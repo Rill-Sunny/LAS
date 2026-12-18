@@ -225,13 +225,13 @@ class AuthRegistrationTest {
 
         AppUser user = new AppUser();
         user.setId(42L);
-        given(appUserMapper.findById(42L)).willReturn(user);
+        given(appUserMapper.findForJwt(42L)).willReturn(user);
 
         mvc.perform(get("/auth/register")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + JwtTestTokens.token(jwtEncoder, 42L, "USER")))
                 .andExpect(status().isMethodNotAllowed());
 
-        verify(appUserMapper).findById(42L);
+        verify(appUserMapper).findForJwt(42L);
         verify(appUserMapper, never()).insert(any(AppUser.class));
     }
 

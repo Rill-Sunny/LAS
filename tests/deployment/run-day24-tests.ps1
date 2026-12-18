@@ -126,7 +126,7 @@ try {
         $version=Invoke-DatabaseSql $compose 'SELECT VERSION();'
         Check ($version -match '^8\.4\.11') "Unexpected MySQL version: $version"
         $migration=Invoke-DatabaseSql $compose 'SELECT version,description,success FROM flyway_schema_history ORDER BY installed_rank;'
-        Check (($migration -split "\r?\n").Count -eq 18) 'Not all 18 migrations were applied'
+        Check (($migration -split "\r?\n").Count -eq 20) 'Not all 20 migrations were applied'
         Save-Json 'database-version.json' @{version=$version;migrations=$migration}
     }
     if($Stage -in @('All','Business')){

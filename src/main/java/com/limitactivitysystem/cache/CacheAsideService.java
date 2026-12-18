@@ -11,6 +11,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 import java.time.Duration;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
 
@@ -18,21 +20,30 @@ import java.util.function.Supplier;
 @Service
 public class CacheAsideService {
     private static final Logger LOG = LoggerFactory.getLogger(CacheAsideService.class);
-    private static final int ORIGIN_CONCURRENCY = 32;
-    private static final Object[] STRIPES = new Object[256];
-
-    static {
-        for (int i = 0; i < STRIPES.length; i++) STRIPES[i] = new Object();
-    }
-
+    private final ReentrantLock[] stripes = new ReentrantLock[256];
+    private final long waitNanos;
     private final RedisCacheStore cache;
     private final CacheInvalidationRecorder generations;
     private final ObjectMapper mapper;
     private final CacheMetrics metrics;
-    private final Semaphore originSlots = new Semaphore(ORIGIN_CONCURRENCY, true);
+    private final Semaphore originSlots;
 
     public CacheAsideService(RedisCacheStore cache, CacheInvalidationRecorder generations,
                              ObjectMapper mapper, CacheMetrics metrics) {
+        this(cache, generations, mapper, metrics, 6, 3000);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public CacheAsideService(RedisCacheStore cache, CacheInvalidationRecorder generations,
+                             ObjectMapper mapper, CacheMetrics metrics,
+                             @org.springframework.beans.factory.annotation.Value("${cache.origin.permits:6}") int permits,
+                             @org.springframework.beans.factory.annotation.Value("${cache.origin.wait-ms:3000}") long waitMs) {
+        if (permits < 1 || permits > 32 || waitMs < 1 || waitMs > 10000) {
+            throw new IllegalArgumentException("Invalid cache origin budget");
+        }
+        this.originSlots = new Semaphore(permits, true);
+        this.waitNanos = TimeUnit.MILLISECONDS.toNanos(waitMs);
+        java.util.Arrays.setAll(stripes, ignored -> new ReentrantLock(true));
         this.cache = cache;
         this.generations = generations;
         this.mapper = mapper;
@@ -40,6 +51,10 @@ public class CacheAsideService {
     }
 
     public <T> T get(String cacheIdentity, Class<T> valueType, Supplier<T> loader) {
+        return get(cacheIdentity, valueType, loader, false);
+    }
+
+    public <T> T get(String cacheIdentity, Class<T> valueType, Supplier<T> loader, boolean bypass) {
         // A transaction can have uncommitted generation changes. Bypass both cache reads and
         // fills until it completes so a rollback cannot publish transaction-local state.
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
@@ -47,14 +62,34 @@ public class CacheAsideService {
             return loader.get();
         }
 
-        CacheRead<T> first = read(cacheIdentity, valueType);
+        CacheRead<T> first = bypass ? CacheRead.unavailable() : read(cacheIdentity, valueType);
         if (first.hit()) {
             metrics.hit(cacheIdentity);
             return first.value();
         }
 
-        Object stripe = STRIPES[Math.floorMod(cacheIdentity.hashCode(), STRIPES.length)];
-        synchronized (stripe) {
+        long deadline = System.nanoTime() + waitNanos;
+        var stripe = stripes[Math.floorMod(cacheIdentity.hashCode(), stripes.length)];
+        try {
+            if (!stripe.tryLock(0, TimeUnit.NANOSECONDS)) {
+                // Followers wait for the current fill, then re-read Redis concurrently.
+                // Never reuse the leader's value across a possible invalidation.
+                lockUntil(stripe, deadline);
+                if (first.available()) {
+                    stripe.unlock();
+                    first = read(cacheIdentity, valueType);
+                    if (first.hit()) {
+                        metrics.hit(cacheIdentity);
+                        return first.value();
+                    }
+                    lockUntil(stripe, deadline);
+                }
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new CacheBackendBusyException();
+        }
+        try {
             boolean redisAvailable = first.available();
             if (redisAvailable) {
                 CacheRead<T> second = read(cacheIdentity, valueType);
@@ -67,18 +102,20 @@ public class CacheAsideService {
 
             metrics.miss(cacheIdentity);
             metrics.databaseFallback(cacheIdentity);
+            acquire(deadline);
             try {
-                originSlots.acquire();
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("Interrupted while waiting for a cache origin slot", interrupted);
-            }
-            try {
+                if (!redisAvailable) return loader.get();
                 long fillStartedAt = System.currentTimeMillis();
                 long observedGeneration = generations.currentGeneration(cacheIdentity);
+                try {
+                    cache.prepareGeneration(cacheIdentity, observedGeneration);
+                } catch (DataAccessException failure) {
+                    metrics.redisFailure(CacheMetrics.RedisOperation.FILL, failure);
+                    return loader.get();
+                }
                 T value = loader.get();
                 long currentGeneration = generations.currentGeneration(cacheIdentity);
-                if (redisAvailable && currentGeneration == observedGeneration) {
+                if (currentGeneration == observedGeneration) {
                     try {
                         String serialized = mapper.writeValueAsString(new CacheEnvelope(currentGeneration, value != null, value));
                         Duration ttl = value == null
@@ -98,7 +135,60 @@ public class CacheAsideService {
             } finally {
                 originSlots.release();
             }
+        } finally {
+            stripe.unlock();
         }
+    }
+
+    public <T> T loadBatch(Supplier<T> loader) {
+        acquire(System.nanoTime() + waitNanos);
+        try {
+            return loader.get();
+        } finally {
+            originSlots.release();
+        }
+    }
+
+    private static void lockUntil(ReentrantLock stripe, long deadline) throws InterruptedException {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0 || !stripe.tryLock(remaining, TimeUnit.NANOSECONDS)) {
+            throw new CacheBackendBusyException();
+        }
+    }
+
+    private void acquire(long deadline) {
+        try {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0 || !originSlots.tryAcquire(remaining, TimeUnit.NANOSECONDS)) {
+                throw new CacheBackendBusyException();
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new CacheBackendBusyException();
+        }
+    }
+
+    /** Lists reuse detail entries. Only detail requests populate them, avoiding scan pollution. */
+    public <T> java.util.Map<String, T> readMany(java.util.Map<String, Long> versions, Class<T> type) {
+        if (versions.isEmpty() || TransactionSynchronizationManager.isActualTransactionActive()) return java.util.Map.of();
+        if (versions.size() > 100) throw new IllegalArgumentException("At most 100 cache identities");
+        var hits = new java.util.HashMap<String, T>();
+        try {
+            cache.readMany(versions).forEach((key, raw) -> {
+                try {
+                    var envelope = mapper.readTree(raw);
+                    if (envelope.path("found").asBoolean() && envelope.path("generation").asLong(-1) == versions.get(key)) {
+                        var value = mapper.treeToValue(envelope.get("value"), type);
+                        if (value != null) hits.put(key, value);
+                    }
+                } catch (JsonProcessingException | IllegalArgumentException ignored) {
+                    LOG.debug("Discarding invalid batch cache entry {}", key);
+                }
+            });
+        } catch (DataAccessException unavailable) {
+            metrics.redisFailure(CacheMetrics.RedisOperation.READ, unavailable);
+        }
+        return hits;
     }
 
     private <T> CacheRead<T> read(String cacheIdentity, Class<T> valueType) {

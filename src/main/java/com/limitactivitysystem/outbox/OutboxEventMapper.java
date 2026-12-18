@@ -24,21 +24,37 @@ public interface OutboxEventMapper {
                @Param("aggregateId") Long aggregateId, @Param("payload") String payload,
                @Param("traceparent") String traceparent);
 
+    // Nonlocking hints only. Do not hold secondary-index locks while waiting on a
+    // publisher that already owns the primary key and needs to change its lease.
+    @Select("""
+            (SELECT event_id FROM outbox_event
+             WHERE status='CLAIMED' AND lease_until <= CURRENT_TIMESTAMP(3)
+             ORDER BY lease_until, created_at, event_id LIMIT #{limit})
+            UNION ALL
+            (SELECT event_id FROM outbox_event
+             WHERE status='PENDING' AND next_attempt_at <= CURRENT_TIMESTAMP(3) AND attempts < #{maxAttempts}
+             ORDER BY next_attempt_at, created_at, event_id LIMIT #{limit})
+            """)
+    @Options(useCache=false, flushCache=Options.FlushCachePolicy.TRUE)
+    @Transactional(propagation = Propagation.MANDATORY)
+    List<String> candidates(int limit, int maxAttempts);
+
     @Update("""
-            UPDATE outbox_event
+            UPDATE outbox_event FORCE INDEX (PRIMARY)
             SET status = 'FAILED', lease_until = NULL, lease_token = NULL,
                 failure_reason = COALESCE(failure_reason, 'Claim lease expired after maximum attempts')
-            WHERE status = 'CLAIMED' AND lease_until <= CURRENT_TIMESTAMP(3) AND attempts >= #{maxAttempts}
+            WHERE event_id=#{id} AND status = 'CLAIMED'
+              AND lease_until <= CURRENT_TIMESTAMP(3) AND attempts >= #{maxAttempts}
             """)
-    int failExhaustedLeases(@Param("maxAttempts") int maxAttempts);
+    @Transactional(propagation = Propagation.MANDATORY)
+    int failExhaustedLease(String id, int maxAttempts);
 
     @Select("""
             SELECT event_id, event_type, aggregate_id, payload, status, attempts, lease_until, lease_token, traceparent
-            FROM outbox_event
-            WHERE (status = 'PENDING' AND next_attempt_at <= CURRENT_TIMESTAMP(3) AND attempts < #{maxAttempts})
-               OR (status = 'CLAIMED' AND lease_until <= CURRENT_TIMESTAMP(3) AND attempts < #{maxAttempts})
-            ORDER BY created_at, event_id
-            LIMIT #{limit}
+            FROM outbox_event FORCE INDEX (PRIMARY)
+            WHERE event_id=#{id}
+              AND ((status = 'PENDING' AND next_attempt_at <= CURRENT_TIMESTAMP(3) AND attempts < #{maxAttempts})
+               OR (status = 'CLAIMED' AND lease_until <= CURRENT_TIMESTAMP(3)))
             FOR UPDATE SKIP LOCKED
             """)
     @Results(id = "outboxEventResult", value = {
@@ -54,10 +70,10 @@ public interface OutboxEventMapper {
     })
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
     @Transactional(propagation = Propagation.MANDATORY)
-    List<OutboxEvent> findClaimable(@Param("limit") int limit, @Param("maxAttempts") int maxAttempts);
+    OutboxEvent lockCandidate(String id, int maxAttempts);
 
     @Update("""
-            UPDATE outbox_event
+            UPDATE outbox_event FORCE INDEX (PRIMARY)
             SET status = 'CLAIMED', attempts = attempts + 1,
                 lease_until = DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL #{leaseSeconds} SECOND),
                 lease_token = #{leaseToken}
@@ -72,9 +88,19 @@ public interface OutboxEventMapper {
 
     @Update("""
             UPDATE outbox_event
+            SET lease_until = TIMESTAMPADD(SECOND, #{seconds}, CURRENT_TIMESTAMP(3))
+            WHERE event_id = #{id} AND status = 'CLAIMED' AND lease_token = #{token}
+              AND lease_until > CURRENT_TIMESTAMP(3)
+            """)
+    @Transactional(propagation = Propagation.MANDATORY)
+    int renew(String id, String token, int seconds);
+
+    @Update("""
+            UPDATE outbox_event
             SET status = 'SENT', published_at = CURRENT_TIMESTAMP(3),
                 lease_until = NULL, lease_token = NULL, failure_reason = NULL
             WHERE event_id = #{eventId} AND status = 'CLAIMED' AND lease_token = #{leaseToken}
+              AND lease_until > CURRENT_TIMESTAMP(3)
             """)
     @Transactional(propagation = Propagation.MANDATORY)
     int markSent(@Param("eventId") String eventId, @Param("leaseToken") String leaseToken);
@@ -86,6 +112,7 @@ public interface OutboxEventMapper {
                     ELSE DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL #{retryDelaySeconds} SECOND) END,
                 lease_until = NULL, lease_token = NULL, failure_reason = #{failureReason}
             WHERE event_id = #{eventId} AND status = 'CLAIMED' AND lease_token = #{leaseToken}
+              AND lease_until > CURRENT_TIMESTAMP(3)
             """)
     @Transactional(propagation = Propagation.MANDATORY)
     int markPublishFailed(@Param("eventId") String eventId, @Param("leaseToken") String leaseToken,

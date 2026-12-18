@@ -94,6 +94,22 @@ class PaymentRetryMySqlIntegrationTest extends PaymentResourceTestSupport {
 
     @AfterEach void stopCapture() { logger.detachAppender(logs); logs.stop(); observer.current.remove(); }
 
+    @Autowired private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
+    @Autowired private com.limitactivitysystem.ticketorder.service.PaymentScopeLookup scopeLookup;
+
+    @Test void scopeLookupReturnsItsConnectionBeforeWaitingForAdmission() throws Exception {
+        var order = payableOrder();
+        var outside = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+        outside.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+        outside.executeWithoutResult(status -> {
+            assertThat(TransactionSynchronizationManager.isSynchronizationActive()).isTrue();
+            assertThat(scopeLookup.paymentScope(order.getOrderId(), buyer.getId())).isEqualTo(session.getActivitySessionId());
+            assertThat(scopeLookup.paymentScope(order.getOrderId(), publisher.getId())).isNull();
+            assertThat(TransactionSynchronizationManager.hasResource(jdbc.getDataSource())).isFalse();
+        });
+    }
+
     @Test void aRealTimeoutAfterAllResourceWritesRollsBackThenANewAttemptCommits() throws Exception {
         var order = payableOrder();
         var blocker = payableOrder();

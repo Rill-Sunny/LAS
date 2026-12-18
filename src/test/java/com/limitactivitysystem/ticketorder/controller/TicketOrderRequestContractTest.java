@@ -63,8 +63,8 @@ class TicketOrderRequestContractTest {
         AppUser publisher = new AppUser();
         publisher.setId(2L);
         publisher.setRole("PUBLISHER");
-        given(users.findById(1L)).willReturn(user);
-        given(users.findById(2L)).willReturn(publisher);
+        given(users.findForJwt(1L)).willReturn(user);
+        given(users.findForJwt(2L)).willReturn(publisher);
         accepted = null;
         given(orders.createOrder(any())).willAnswer(invocation -> {
             accepted = invocation.getArgument(0);

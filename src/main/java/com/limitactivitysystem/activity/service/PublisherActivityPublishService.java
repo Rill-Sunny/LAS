@@ -10,6 +10,7 @@ import com.limitactivitysystem.activity.model.Activity;
 import com.limitactivitysystem.activity.model.ActivitySession;
 import com.limitactivitysystem.activity.model.SessionZone;
 import com.limitactivitysystem.cache.CacheInvalidationRecorder;
+import com.limitactivitysystem.reservation.mapper.FreeSessionQuotaMapper;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -27,12 +28,13 @@ public class PublisherActivityPublishService {
     private final ActivityOwnershipService ownershipService;
     private final ActivitySessionConfigurationValidator sessionConfigurationValidator;
     private final CacheInvalidationRecorder invalidations;
+    private final FreeSessionQuotaMapper quotas;
 
     public PublisherActivityPublishService(ActivityMapper activityMapper, ActivitySessionMapper sessionMapper,
                                            SessionZoneMapper zoneMapper, SessionSeatMapper seatMapper,
                                            ActivityOwnershipService ownershipService,
                                            ActivitySessionConfigurationValidator sessionConfigurationValidator,
-                                           CacheInvalidationRecorder invalidations) {
+                                           CacheInvalidationRecorder invalidations, FreeSessionQuotaMapper quotas) {
         this.activityMapper = activityMapper;
         this.sessionMapper = sessionMapper;
         this.zoneMapper = zoneMapper;
@@ -40,6 +42,7 @@ public class PublisherActivityPublishService {
         this.ownershipService = ownershipService;
         this.sessionConfigurationValidator = sessionConfigurationValidator;
         this.invalidations = invalidations;
+        this.quotas = quotas;
     }
 
     // Account lookup may precede a wait for the root lock. READ_COMMITTED prevents that earlier
@@ -83,6 +86,12 @@ public class PublisherActivityPublishService {
         if ("PAID".equals(activity.getType())) {
             for (ActivitySession session : sessions) {
                 validatePaidSessionResources(session);
+            }
+        } else {
+            for (ActivitySession session : sessions) {
+                if (quotas.createForPublication(session.getActivitySessionId(), session.getCapacity()) != 1) {
+                    throw new IllegalStateException("Free quota creation failed for session " + session.getActivitySessionId());
+                }
             }
         }
 

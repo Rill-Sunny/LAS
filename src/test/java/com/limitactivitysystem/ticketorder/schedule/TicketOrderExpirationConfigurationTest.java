@@ -12,6 +12,7 @@ import static org.mockito.Mockito.mock;
 class TicketOrderExpirationConfigurationTest {
     private final ApplicationContextRunner context = new ApplicationContextRunner()
             .withUserConfiguration(TicketOrderExpirationConfiguration.class)
+            .withBean("expiryScheduler", org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler.class)
             .withBean(TicketOrderMapper.class, () -> mock(TicketOrderMapper.class))
             .withBean(TicketOrderCloseService.class, () -> mock(TicketOrderCloseService.class))
             .withPropertyValues("ticket-order.expiration.initial-delay-ms=60000");

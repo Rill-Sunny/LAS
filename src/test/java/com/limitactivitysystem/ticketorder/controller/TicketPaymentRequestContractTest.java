@@ -45,7 +45,7 @@ class TicketPaymentRequestContractTest {
     @BeforeEach void authenticatedConsumerAccounts() {
         for (long id : List.of(1L, 2L)) {
             AppUser user = new AppUser(); user.setId(id); user.setRole(id == 1 ? "USER" : "PUBLISHER");
-            given(users.findById(id)).willReturn(user);
+            given(users.findForJwt(id)).willReturn(user);
         }
     }
 
@@ -101,7 +101,7 @@ class TicketPaymentRequestContractTest {
 
     @Test void anOldTokenFromADisabledAccountIsUnauthorized() throws Exception {
         AppUser disabled = new AppUser(); disabled.setId(1L); disabled.setRole("USER"); disabled.setStatus("DISABLED");
-        given(users.findById(1L)).willReturn(disabled);
+        given(users.findForJwt(1L)).willReturn(disabled);
         mvc.perform(post("/ticket-orders/50/pay").header(HttpHeaders.AUTHORIZATION, bearer("USER")))
                 .andExpect(status().isUnauthorized());
         verifyNoInteractions(payments);

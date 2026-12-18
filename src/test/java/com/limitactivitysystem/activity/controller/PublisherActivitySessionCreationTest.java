@@ -83,9 +83,11 @@ class PublisherActivitySessionCreationTest {
         publisher = new AppUser();
         publisher.setId(2L);
         publisher.setRole("PUBLISHER");
+        given(appUserMapper.findForJwt(2L)).willReturn(publisher);
         given(appUserMapper.findById(2L)).willReturn(publisher);
         AppUser buyer = new AppUser();
         buyer.setId(1L);
+        given(appUserMapper.findForJwt(1L)).willReturn(buyer);
         given(appUserMapper.findById(1L)).willReturn(buyer);
 
         activity = new Activity();
@@ -252,7 +254,8 @@ class PublisherActivitySessionCreationTest {
         disabled.setId(2L);
         disabled.setRole("PUBLISHER");
         disabled.setStatus("DISABLED");
-        given(appUserMapper.findById(2L)).willReturn(publisher, disabled);
+        given(appUserMapper.findForJwt(2L)).willReturn(publisher);
+        given(appUserMapper.findById(2L)).willReturn(disabled);
         performCreate(validRequest(), 401);
         verifyNoInteractions(activityMapper, sessionMapper);
         verify(connection).rollback();
@@ -262,7 +265,8 @@ class PublisherActivitySessionCreationTest {
     void roleRevokedAfterAuthenticationIsRejectedInsideService() throws Exception {
         AppUser revoked = new AppUser();
         revoked.setId(2L);
-        given(appUserMapper.findById(2L)).willReturn(publisher, revoked);
+        given(appUserMapper.findForJwt(2L)).willReturn(publisher);
+        given(appUserMapper.findById(2L)).willReturn(revoked);
         performCreate(validRequest(), 403);
         verifyNoInteractions(activityMapper, sessionMapper);
         verify(connection).rollback();

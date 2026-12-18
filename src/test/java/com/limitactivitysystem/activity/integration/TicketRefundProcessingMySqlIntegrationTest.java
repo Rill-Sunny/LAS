@@ -246,7 +246,17 @@ class TicketRefundProcessingMySqlIntegrationTest extends PaymentResourceTestSupp
         var accepted = acceptBody(input);
         var completed = process(accepted.refundId());
         var before = snapshot();
-        assertThat(process(accepted.refundId())).isEqualTo(completed);
+        var probe = new Probe();
+        observation.current.set(probe);
+        try {
+            assertThat(process(accepted.refundId())).isEqualTo(completed);
+        } finally {
+            observation.current.remove();
+        }
+        assertThat(probe.writes).isEmpty();
+        assertThat(probe.statements).noneMatch(id -> id.endsWith("ForUpdate"))
+                .anyMatch(id -> id.endsWith("TicketOrderMapper.findById"))
+                .anyMatch(id -> id.endsWith("findByIdForShare"));
         assertThat(acceptBody(input)).isEqualTo(completed);
         assertThat(snapshot()).isEqualTo(before);
     }
@@ -312,12 +322,12 @@ class TicketRefundProcessingMySqlIntegrationTest extends PaymentResourceTestSupp
         var waiterId = new java.util.concurrent.atomic.AtomicLong();
         var holderProbe = new Probe(); var waiterProbe = new Probe();
         holderProbe.afterStatement = id -> {
-            if (id.endsWith("SessionZoneMapper.findByIdForUpdate") && holderId.compareAndSet(0, connectionId())) {
+            if (isZoneLock(id) && holderId.compareAndSet(0, connectionId())) {
                 held.countDown(); await(release);
             }
         };
         waiterProbe.beforeStatement = id -> {
-            if (id.endsWith("QualificationGuardMapper.ensureExists")) {
+            if (id.endsWith("QualificationGuardMapper.ensureExists") || id.endsWith(".lockAndAdvanceForPayment")) {
                 waiterId.set(connectionId()); attempting.countDown();
             }
         };
@@ -345,16 +355,24 @@ class TicketRefundProcessingMySqlIntegrationTest extends PaymentResourceTestSupp
         assertThat(zoneMapper.findById(secondZone.getZoneId()).getRemainsAmount()).isEqualTo(5);
     }
 
+    private static boolean isZoneLock(String id) {
+        return id.endsWith("SessionZoneMapper.findByIdForUpdate") || id.endsWith("SessionZoneMapper.decreaseStockForSession");
+    }
+
     private void assertQuotaBeforeZones(Probe probe) {
         int quota = probe.statements.indexOf("com.limitactivitysystem.ticketorder.mapper.UserSessionPurchaseMapper.findForUpdate");
         if (quota < 0) { quota = probe.statements.indexOf("com.limitactivitysystem.ticketorder.mapper.UserSessionPurchaseMapper.ensureExists"); }
         int guard = probe.statements.indexOf("com.limitactivitysystem.qualification.mapper.QualificationGuardMapper.lockVersion");
+        if (guard < 0) { guard = probe.statements.indexOf("com.limitactivitysystem.qualification.mapper.QualificationGuardMapper.lockAndAdvanceForPayment"); }
         assertThat(guard).isNotNegative().isLessThan(quota);
-        assertThat(quota).isNotNegative().isLessThan(probe.statements.indexOf("com.limitactivitysystem.activity.mapper.SessionZoneMapper.findByIdForUpdate"));
-        assertThat(probe.zoneIds).isSorted();
+        var indices = java.util.stream.IntStream.range(0, probe.statements.size())
+                .filter(i -> isZoneLock(probe.statements.get(i))).boxed().toList();
+        assertThat(indices).isNotEmpty();
+        assertThat(quota).isNotNegative().isLessThan(indices.getFirst());
+        assertThat(probe.zoneIds).isNotEmpty().isSorted();
         int seat = probe.statements.indexOf("com.limitactivitysystem.activity.mapper.SessionSeatMapper.findByIdForUpdate");
         if (seat < 0) { seat = probe.statements.indexOf("com.limitactivitysystem.activity.mapper.SessionSeatMapper.occupySeat"); }
-        assertThat(seat).isGreaterThan(probe.statements.lastIndexOf("com.limitactivitysystem.activity.mapper.SessionZoneMapper.findByIdForUpdate"));
+        assertThat(seat).isGreaterThan(indices.getLast());
         assertThat(probe.seatIds).isSorted(); assertThat(probe.occupiedSeatIds).isSorted();
     }
 
@@ -744,7 +762,7 @@ class TicketRefundProcessingMySqlIntegrationTest extends PaymentResourceTestSupp
                     probe.beforeFailureRecording.run();
                 }
                 if (id.endsWith("TicketOrderMapper.findByIdForUpdate")) { probe.beforeOrder.run(); }
-                if (id.endsWith("SessionZoneMapper.findByIdForUpdate")) { probe.zoneIds.add((Long) ((Map<?, ?>) invocation.getArgs()[1]).get("zoneId")); }
+                if (isZoneLock(id)) { probe.zoneIds.add((Long) ((Map<?, ?>) invocation.getArgs()[1]).get("zoneId")); }
                 if (id.endsWith("SessionSeatMapper.findByIdForUpdate")) { probe.seatIds.add((Long) ((Map<?, ?>) invocation.getArgs()[1]).get("seatId")); }
                 if (id.endsWith("SessionSeatMapper.occupySeat")) { probe.occupiedSeatIds.add((Long) ((Map<?, ?>) invocation.getArgs()[1]).get("seatId")); }
                 if (id.endsWith("RefundTicketMapper.lockTicket")) { probe.ticketIds.add((Long) ((Map<?, ?>) invocation.getArgs()[1]).get("ticketId")); }

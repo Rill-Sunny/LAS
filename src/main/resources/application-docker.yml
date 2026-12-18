@@ -1,7 +1,14 @@
 server:
   port: 8080
   shutdown: graceful
+payment:
+  preload: true
+reservation:
+  preload: true
 spring:
+  mvc:
+    servlet:
+      load-on-startup: 1
   lifecycle:
     timeout-per-shutdown-phase: 25s
   datasource:
@@ -10,6 +17,8 @@ spring:
     password: ${SPRING_DATASOURCE_PASSWORD}
     hikari:
       maximum-pool-size: 10
+      data-source-properties:
+        useLocalSessionState: true
       minimum-idle: 2
       connection-timeout: 3000
       validation-timeout: 1000

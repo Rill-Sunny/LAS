@@ -32,7 +32,11 @@ class PaymentRetryExecutorTest {
     private PaymentRetryExecutor retries;
     private final TicketPaymentResponse paid = new TicketPaymentResponse(1L, 2L, null, "PAID", null, List.of());
 
-    @BeforeEach void executor() { retries = new PaymentRetryExecutor(payment, backoff, telemetry); }
+    @Mock private PaymentScopeGuard guard;
+    @BeforeEach void executor() {
+        given(guard.route(anyLong(), anyLong())).willReturn(new java.util.concurrent.Semaphore(1));
+        retries = new PaymentRetryExecutor(payment, backoff, telemetry, new PaymentAdmission(4, 110, 8000, 100,
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry()), guard); }
 
     @Test void mixedTechnicalConflictsRetryTwiceAndCountEachActualReason() {
         given(payment.pay(1L)).willThrow(conflict(1213, "40001"), conflict(1205, "40001")).willReturn(paid);
@@ -67,14 +71,20 @@ class PaymentRetryExecutorTest {
         var failure = new TicketOrderException(code, "Rejected");
         given(payment.pay(1L)).willThrow(failure);
         assertThatThrownBy(() -> retries.pay(5L, 1L)).isSameAs(failure);
-        verify(payment).pay(1L); verifyNoInteractions(backoff, telemetry);
+        verify(payment).pay(1L);
+        verify(telemetry).startAttempt(1L, 1);
+        verifyNoInteractions(backoff);
+        verifyNoMoreInteractions(telemetry);
     }
 
     @Test void whitelistRejectionIsNotRetried() {
         var failure = new QualificationDeniedException();
         given(payment.pay(1L)).willThrow(failure);
         assertThatThrownBy(() -> retries.pay(5L, 1L)).isSameAs(failure);
-        verify(payment).pay(1L); verifyNoInteractions(backoff, telemetry);
+        verify(payment).pay(1L);
+        verify(telemetry).startAttempt(1L, 1);
+        verifyNoInteractions(backoff);
+        verifyNoMoreInteractions(telemetry);
     }
 
     @Test void sqlErrorsAndConnectionFailuresOutsideTheAllowlistAreNotRetried() {
@@ -83,7 +93,10 @@ class PaymentRetryExecutorTest {
             doThrow(failure).when(payment).pay(1L);
             assertThatThrownBy(() -> retries.pay(5L, 1L)).isSameAs(failure);
         }
-        verify(payment, times(4)).pay(1L); verifyNoInteractions(backoff, telemetry);
+        verify(payment, times(4)).pay(1L);
+        verify(telemetry, times(4)).startAttempt(1L, 1);
+        verifyNoInteractions(backoff);
+        verifyNoMoreInteractions(telemetry);
     }
 
     @Test void aBusinessRejectionAfterRollbackIsReturnedWithoutAnotherRetry() {
@@ -95,9 +108,12 @@ class PaymentRetryExecutorTest {
     }
 
     @Test void interruptedBackoffPreservesTheInterruptAndDoesNotStartAnotherTransaction() {
-        var executor = new PaymentRetryExecutor(payment, new PaymentRetryBackoff(), telemetry);
-        given(payment.pay(1L)).willThrow(conflict(1205, "HY000"));
-        Thread.currentThread().interrupt();
+        var executor = new PaymentRetryExecutor(payment, new PaymentRetryBackoff(), telemetry, new PaymentAdmission(4, 110, 8000, 100,
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry()), guard);
+        given(payment.pay(1L)).willAnswer(call -> {
+            Thread.currentThread().interrupt();
+            throw conflict(1205, "HY000");
+        });
         try {
             assertThatThrownBy(() -> executor.pay(5L, 1L)).isInstanceOf(IllegalStateException.class)
                     .hasCauseInstanceOf(InterruptedException.class);
@@ -105,6 +121,16 @@ class PaymentRetryExecutorTest {
             verify(payment).pay(1L);
             verify(telemetry, never()).recordRetry(any());
         } finally { Thread.interrupted(); }
+    }
+
+    @Test void neverRetryUnconfirmedCompletionEvenForAnOtherwiseRetryableSqlState() {
+        var timing = mock(com.limitactivitysystem.observability.PaymentTiming.class);
+        given(telemetry.startAttempt(1L, 1)).willReturn(timing);
+        var failure = conflict(1213, "40001");
+        given(payment.pay(1L)).willThrow(failure);
+        assertThatThrownBy(() -> retries.pay(5L, 1L)).isSameAs(failure);
+        verify(payment).pay(1L);
+        verifyNoInteractions(backoff);
     }
 
     private CannotAcquireLockException conflict(int code, String state) {

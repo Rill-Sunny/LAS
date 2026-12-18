@@ -6,6 +6,8 @@ import java.util.concurrent.ThreadLocalRandom;
 
 @Component
 public class PaymentRetryBackoff {
+    static long maxDelayMs(int retryNumber) { return 50L * retryNumber + 25; }
+
     public void pause(int retryNumber) {
         long millis = 50L * retryNumber + ThreadLocalRandom.current().nextLong(26);
         try {

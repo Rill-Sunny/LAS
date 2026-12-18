@@ -92,6 +92,7 @@ class ProductCatalogMySqlIntegrationTest extends PaymentResourceTestSupport {
     @Autowired CacheAsideService cacheAside;
     @Autowired ActivityQueryService activityQueries;
     @Autowired ProductQueryService productQueries;
+    @MockitoSpyBean ProductQueryTransactionService publicCatalog;
     @Autowired MeterRegistry meterRegistry;
     @Autowired CacheInvalidationRecorder cacheInvalidations;
     @Autowired StringRedisTemplate redis;
@@ -663,6 +664,67 @@ class ProductCatalogMySqlIntegrationTest extends PaymentResourceTestSupport {
     }
 
     @Test @RequiresEnvironmentVariable(named="REDIS_TEST_ENABLED",matches="true")
+    void productCacheBypassIgnoresAndDoesNotRefillRedis() throws Exception {
+        long id=live("PUBLIC",null,null);
+        String identity="las:product:"+id;
+        String key=redisKey(identity);
+        var detail=productQueries.get(id);
+        String previous=redis.opsForValue().get(key);
+        assertThat(previous).isNotNull();
+        assertThat(cacheAside.get(identity,ProductResponse.class,()->null,true)).isNull();
+        assertThat(redis.opsForValue().get(key)).isEqualTo(previous);
+        redis.delete(key);
+        assertThat(cacheAside.get(identity,ProductResponse.class,()->detail,true)).isSameAs(detail);
+        assertThat(redis.hasKey(key)).isFalse();
+    }
+
+    @Test @RequiresEnvironmentVariable(named="REDIS_TEST_ENABLED",matches="true")
+    void cachedReadsFailClosedWhenMysqlIsUnavailable() throws Exception {
+        long id=live("PUBLIC",null,null);
+        var sku=productQueries.get(id).skus().getFirst();
+        var unavailable=new org.springframework.transaction.CannotCreateTransactionException("test");
+        org.mockito.Mockito.doThrow(unavailable).when(publicCatalog).publicActivityId(id);
+        org.mockito.Mockito.doThrow(unavailable).when(publicCatalog).publicIdsByActivity(paid.getActivityId());
+        for(String path:List.of("/products/"+id,"/products/"+id+"/skus/"+sku.skuId(),
+                "/activities/"+paid.getActivityId()+"/products")){
+            mvc.perform(get(path)).andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.code").value("PRODUCT_VISIBILITY_UNAVAILABLE"));
+        }
+    }
+
+    @Test @RequiresEnvironmentVariable(named="REDIS_TEST_ENABLED",matches="true")
+    void hotListChecksTheParentInBulkAndRejectsASwappedCacheEntry() throws Exception {
+        long first=live("PUBLIC",null,null),second=live("PUBLIC",null,null);
+        productQueries.get(first);productQueries.get(second);
+        org.mockito.Mockito.clearInvocations(publicCatalog);
+        assertThat(productQueries.byActivity(paid.getActivityId())).extracting(ProductResponse::productId)
+                .containsExactly(first,second);
+        org.mockito.Mockito.verify(publicCatalog).publicIdsByActivity(paid.getActivityId());
+        org.mockito.Mockito.verifyNoMoreInteractions(publicCatalog);
+        String firstKey=redisKey("las:product:"+first);
+        String forged=redis.opsForValue().get(firstKey).replace("\"activityId\":"+paid.getActivityId(),
+                "\"activityId\":"+other.getActivityId());
+        redis.opsForValue().set(firstKey,forged,java.time.Duration.ofSeconds(30));
+        mvc.perform(get("/products/{id}",first)).andExpect(status().isNotFound());
+    }
+
+    @RepeatedTest(10) @RequiresEnvironmentVariable(named="REDIS_TEST_ENABLED",matches="true")
+    void delayedProductRefillCannotOverrideCancelledActivity() throws Exception {
+        long id=live("PUBLIC",null,null);
+        var detail=productQueries.get(id);
+        var key=redisKey("las:product:"+id);
+        String stale=redis.opsForValue().get(key);
+        assertThat(stale).isNotNull();
+        redis.delete(key);
+        jdbc.update("UPDATE activity SET status='CANCELLED' WHERE activity_id=?",paid.getActivityId());
+        // Simulate an in-flight pre-cancellation loader publishing its value after commit.
+        redis.opsForValue().set(key,stale,java.time.Duration.ofSeconds(30));
+        mvc.perform(get("/products/{id}",id)).andExpect(status().isNotFound());
+        mvc.perform(get("/products/{id}/skus/{sku}",id,detail.skus().getFirst().skuId()))
+                .andExpect(status().isNotFound());
+        assertThat(productQueries.byActivity(paid.getActivityId())).isEmpty();
+    }
+    @Test @RequiresEnvironmentVariable(named="REDIS_TEST_ENABLED",matches="true")
     void productOffSaleCommitInvalidatesItsPreviouslyCachedPublicDetail() throws Exception {
         long id=live("PUBLIC",null,null);String identity="las:product:"+id;
         var cached=productQueries.get(id);assertThat(redis.opsForValue().get(redisKey(identity))).isNotNull();
@@ -829,6 +891,58 @@ class ProductCatalogMySqlIntegrationTest extends PaymentResourceTestSupport {
         redis.delete(redisKey(key));
         evidence("day18-redis-dedupe-token-release",Map.of("fixture",Map.of("label","same-payment-key","orderId",orderId,"requesterId",requesterId),
                 "redisBefore","absent","duplicateRejected",true,"redisAfterOldOwnerRelease","later-owner","redisAfterCleanup","absent"));
+    }
+
+    @Test @RequiresEnvironmentVariable(named="REDIS_TEST_ENABLED",matches="true")
+    void pausedWriteCannotRecreateAnEvictedVersionAfterOffSale() throws Exception {
+        long id = live("PUBLIC", null, null);
+        String identity = "las:product:" + id;
+        String marker = redisKey("las:cache-generation:" + identity);
+        redis.delete(redisKey(identity));
+        var ready = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            ready.countDown();
+            if (!resume.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Timed out before old refill");
+            return call.callRealMethod();
+        }).when(redisCacheStore).writeIfGenerationMatches(org.mockito.ArgumentMatchers.eq(identity),
+                org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyLong());
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var paused = pool.submit(() -> productQueries.get(id));
+            try {
+                assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+                postJson("/publisher/products/"+id+"/off-sale",publisher,Map.of()).andExpect(status().isOk());
+                assertThat(redis.delete(marker)).isTrue();
+            } finally { resume.countDown(); }
+            assertThat(paused.get(5, TimeUnit.SECONDS).productId()).isEqualTo(id);
+            assertThat(redis.hasKey(marker)).isFalse();
+            assertThat(redis.hasKey(redisKey(identity))).isFalse();
+            mvc.perform(get("/products/{id}", id)).andExpect(status().isNotFound());
+        }
+    }
+
+    @Test @RequiresEnvironmentVariable(named="REDIS_TEST_ENABLED",matches="true")
+    void redisWorkHasNoActiveTransactionAndOnlyAcknowledgesClaimedGenerations() {
+        String identity = "las:test:claim:" + paid.getActivityId();
+        transactions.executeWithoutResult(status -> {
+            cacheInvalidations.recordDeferred(identity);
+            cacheInvalidations.recordDeferred(identity);
+        });
+        org.mockito.Mockito.doAnswer(call -> {
+            assertThat(org.springframework.transaction.support.TransactionSynchronizationManager
+                    .isActualTransactionActive()).isFalse();
+            transactions.executeWithoutResult(status -> cacheInvalidations.recordDeferred(identity));
+            Thread.sleep(80);
+            return call.callRealMethod();
+        }).when(redisCacheStore).invalidate(identity, 2L);
+        invalidationDelivery.retryPending();
+        org.mockito.Mockito.verify(redisCacheStore).invalidate(identity, 2L);
+        org.mockito.Mockito.verify(redisCacheStore, org.mockito.Mockito.never()).invalidate(identity, 1L);
+        var pending = "SELECT generation FROM cache_invalidation_task WHERE cache_identity=? AND completed_at IS NULL";
+        assertThat(jdbc.queryForList(pending, Long.class, identity)).containsExactly(3L);
+        invalidationDelivery.retryPending();
+        assertThat(jdbc.queryForList(pending, Long.class, identity)).isEmpty();
+        assertThat(redis.opsForValue().get(redisKey("las:cache-generation:" + identity))).isEqualTo("3");
     }
 
     @Test @RequiresEnvironmentVariable(named="REDIS_TEST_ENABLED",matches="true")
@@ -1377,7 +1491,7 @@ class ProductCatalogMySqlIntegrationTest extends PaymentResourceTestSupport {
         evidence("day28-multi-sku-"+point,Map.of("orderId",order,"faultPoint",point,"rollbackUnchanged",true,"finalStockA",3,"finalStockB",4,"finalQuota",3));
     }
 
-    @Test void p16_outOfStockAfterAnEarlierSkuUpdateRollsBackQuotaAndStockThenClosesTheWholeOrder() throws Exception {
+    @Test void p16_outOfStockRollsBackQuotaWithoutDebitsThenClosesTheWholeOrder() throws Exception {
         var configuration=body("PUBLIC",null,null);configuration.put("purchaseLimit",10);
         long productId=product(configuration);long firstSku=sku(productId,"A-FIRST",10).path("skuId").asLong();
         long secondSku=sku(productId,"B-SOLD-OUT",4).path("skuId").asLong();publishProduct(productId);
@@ -1413,7 +1527,7 @@ class ProductCatalogMySqlIntegrationTest extends PaymentResourceTestSupport {
                 "expectedDetectedDifferences",detected,"differencesAfterFixtureRestore",afterSaleViolations()));
     }
 
-    @Test void at12RealCompetingSaleRollsBackEarlierSkuWithoutCorruptingTheLedger() throws Exception {
+    @Test void at12RealCompetingSaleSkipsAllDebitsWithoutCorruptingTheLedger() throws Exception {
         var configuration=body("PUBLIC",null,null);configuration.put("purchaseLimit",10);
         long productId=product(configuration);
         long skuA=sku(productId,"AT12-A",10).path("skuId").asLong();
@@ -1422,19 +1536,13 @@ class ProductCatalogMySqlIntegrationTest extends PaymentResourceTestSupport {
         payOrder("at12-competing-sale",List.of(Map.of("skuId",skuB,"quantity",1)));
         var stockBefore=jdbc.queryForList("SELECT sku_id,remains_stock FROM sku WHERE product_id=? ORDER BY sku_id",productId);
         var quotaBefore=jdbc.queryForList("SELECT * FROM user_product_purchase WHERE user_id=? AND product_id=?",buyer.getId(),productId);
-        AtomicInteger successfulDebits=new AtomicInteger();
-        failures.afterSkuDecrease.set(affected->{
-            if(affected==1) {
-                successfulDebits.incrementAndGet();
-                assertThat(jdbc.queryForObject("SELECT remains_stock FROM sku WHERE sku_id=?",Integer.class,skuA)).isEqualTo(8);
-                assertThat(jdbc.queryForObject("SELECT valid_count FROM user_product_purchase WHERE user_id=? AND product_id=?",Integer.class,buyer.getId(),productId)).isEqualTo(4);
-            }
-        });
+        AtomicInteger debitAttempts=new AtomicInteger();
+        failures.afterSkuDecrease.set(affected -> debitAttempts.incrementAndGet());
         try {
             postJson("/product-orders/"+losing+"/pay",buyer,Map.of()).andExpect(status().isConflict())
                     .andExpect(jsonPath("$.code").value("PRODUCT_ORDER_OUT_OF_STOCK"));
         } finally {failures.afterSkuDecrease.remove();}
-        assertThat(successfulDebits.get()).as("The first SKU must actually be debited inside the failed transaction").isEqualTo(1);
+        assertThat(debitAttempts.get()).as("A known shortage must not issue even a tentative debit").isZero();
         assertThat(jdbc.queryForList("SELECT sku_id,remains_stock FROM sku WHERE product_id=? ORDER BY sku_id",productId)).isEqualTo(stockBefore);
         assertThat(jdbc.queryForList("SELECT * FROM user_product_purchase WHERE user_id=? AND product_id=?",buyer.getId(),productId)).isEqualTo(quotaBefore);
         assertThat(jdbc.queryForObject("SELECT status FROM product_order WHERE order_id=?",String.class,losing)).isEqualTo("CLOSED");

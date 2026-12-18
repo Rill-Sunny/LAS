@@ -1,5 +1,5 @@
 **
 !target/
-!target/limited-activities-system-1.0-SNAPSHOT.jar
+!target/limited-activities-system-1.0.0.jar
 !deploy/
 !deploy/Dockerfile

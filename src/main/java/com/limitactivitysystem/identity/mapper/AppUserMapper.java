@@ -13,6 +13,10 @@ import org.apache.ibatis.annotations.Select;
 @Mapper
 public interface AppUserMapper {
 
+    @Select("SELECT id, role, status FROM app_user WHERE id=#{id}")
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    AppUser findForJwt(@Param("id") Long id);
+
     @Select("""
             SELECT id, username, password_hash, role, status, created_at
             FROM app_user

@@ -265,7 +265,6 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
 
     @ParameterizedTest @CsvSource({"false,.takeOne", "false,.insertIfReservable", "true,.cancelIfActiveBeforeStart", "true,.restoreOne"})
     void failuresAfterEveryMutationRollBackQuotaAndReservationTogether(boolean cancel, String suffix) throws Exception {
-        tx(() -> quotas.initializeForPublishedFreeSession(session.getActivitySessionId()));
         var record = cancel ? createHttp(buyer, session.getActivitySessionId()) : null;
         var before = snapshot();
         var probe = new Probe(); probe.failSuffix = suffix;
@@ -296,7 +295,7 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
         var holder = async(() -> tx(() -> { quotas.findBySessionIdForUpdate(session.getActivitySessionId()); holderId.set(connectionId()); locked.countDown(); await(release); return true; }));
         await(locked);
         var probe = probeAt(cancel ? "20:59:59.999" : "19:59:59.999");
-        probe.attemptSuffix = cancel ? ".findBySessionIdForUpdate" : ".initializeForPublishedFreeSession";
+        probe.attemptSuffix = cancel ? ".findBySessionIdForUpdate" : ".takeOne";
         probe.reached = gate();
         var attempt = async(() -> observed(probe, () -> asUser(buyer, () -> cancel
                 ? reservations.cancel(record.reservationId()) : reservations.create(session.getActivitySessionId()))));
@@ -326,7 +325,7 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void concurrentCreationHasOneWinnerForTheLastSlotOrForOneAccount(boolean sameAccount) throws Exception {
-        if (!sameAccount) { jdbc.update("UPDATE activity_session SET capacity = 1 WHERE activity_session_id = ?", session.getActivitySessionId()); }
+        if (!sameAccount) { oneSlotFixture(); }
         var start = new CyclicBarrier(2);
         var first = async(() -> { start.await(10, TimeUnit.SECONDS); return outcome(buyer, () -> reservations.create(session.getActivitySessionId())); });
         var second = async(() -> { start.await(10, TimeUnit.SECONDS); return outcome(sameAccount ? buyer : otherPublisher, () -> reservations.create(session.getActivitySessionId())); });
@@ -339,10 +338,15 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
         evidence("day9-api-create-race-" + (sameAccount ? "same-account" : "last-slot"), Map.of("outcomes", results, "invariants", "PASS"));
     }
 
+    private void oneSlotFixture() {
+        jdbc.update("UPDATE activity_session SET capacity = 1 WHERE activity_session_id = ?", session.getActivitySessionId());
+        assertThat(jdbc.update("UPDATE free_session_quota SET capacity=1, remaining=1 WHERE session_id=? AND remaining=capacity",
+                session.getActivitySessionId())).isOne();
+    }
+
     @Test void at02TwentyDifferentAccountsPostingForTheLastSlotHaveExactlyOneWinner() throws Exception {
         int concurrency = 20;
-        jdbc.update("UPDATE activity_session SET capacity = 1 WHERE activity_session_id = ?", session.getActivitySessionId());
-        tx(() -> quotas.initializeForPublishedFreeSession(session.getActivitySessionId()));
+        oneSlotFixture();
         assertThat(remaining(session.getActivitySessionId())).isEqualTo(1);
         var actors = new ArrayList<AppUser>();
         for (int i = 0; i < concurrency; i++) {
@@ -355,7 +359,7 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
         assertThat(actors.stream().map(AppUser::getId)).doesNotHaveDuplicates().hasSize(concurrency);
         var probes = actors.stream().map(actor -> new Probe()).toList();
         var start = new CyclicBarrier(concurrency);
-        var results = concurrentHttp(actors, probes, start, ".initializeForPublishedFreeSession",
+        var results = concurrentHttp(actors, probes, start, ".takeOne",
                 "/sessions/" + session.getActivitySessionId() + "/reservations");
         assertThat(results.stream().filter(result -> result.status() == 201)).hasSize(1);
         assertThat(results.stream().filter(result -> result.status() != 201)).hasSize(19)
@@ -376,23 +380,32 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
                 "activeReservations", active, "responses", results, "invariants", "PASS"));
     }
 
-    @Test void databaseUniqueKeyRejectsConcurrentHttpDuplicatesEvenWhenThePrecheckMisses() throws Exception {
-        var first = new Probe(); first.hideActiveReservation = true;
-        var second = new Probe(); second.hideActiveReservation = true;
+    @Test void fullSessionStillReportsExistingReservationForItsOwner() throws Exception {
+        oneSlotFixture();
+        createHttp(buyer, session.getActivitySessionId());
+        var duplicate = requestHttp("/sessions/" + session.getActivitySessionId() + "/reservations", buyer);
+        assertThat(duplicate.status()).isEqualTo(409);
+        assertThat(duplicate.error()).isEqualTo("RESERVATION_ALREADY_ACTIVE");
+        assertThat(remaining(session.getActivitySessionId())).isZero();
+        consistent();
+    }
+
+    @Test void databaseUniqueKeyRejectsConcurrentHttpDuplicatesAfterBothDeductions() throws Exception {
+        var first = new Probe();
+        var second = new Probe();
         var probes = List.of(first, second);
         var results = concurrentHttp(List.of(buyer, buyer), probes, new CyclicBarrier(2),
-                ".initializeForPublishedFreeSession", "/sessions/" + session.getActivitySessionId() + "/reservations");
+                ".takeOne", "/sessions/" + session.getActivitySessionId() + "/reservations");
         assertThat(results.stream().filter(result -> result.status() == 201)).hasSize(1);
         assertThat(results.stream().filter(result -> result.status() == 409).map(HttpOutcome::error))
                 .containsExactly("RESERVATION_ALREADY_ACTIVE");
-        assertThat(probes.stream().filter(probe -> probe.existingReservationHidden)).hasSize(1);
         assertThat(probes).allSatisfy(probe -> assertThat(probe.mutationRows.get("takeOne")).isEqualTo(1));
         assertThat(remaining(session.getActivitySessionId())).isEqualTo(9);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM free_reservation WHERE user_id = ? AND session_id = ? AND status = 'ACTIVE'",
                 Integer.class, buyer.getId(), session.getActivitySessionId())).isEqualTo(1);
         consistent();
         evidence("day9-http-active-key-race", Map.of("userId", buyer.getId(), "sessionId", session.getActivitySessionId(),
-                "precheckMissedExisting", true, "bothTransactionsDeductedBeforeInsert", true,
+                "bothTransactionsDeductedBeforeInsert", true,
                 "remaining", remaining(session.getActivitySessionId()), "responses", results, "invariants", "PASS"));
     }
 
@@ -415,7 +428,7 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void at03ReleasedSlotIsOpenToBothFormerOwnerAndOtherAccount(boolean formerOwnerWins) throws Exception {
-        jdbc.update("UPDATE activity_session SET capacity = 1 WHERE activity_session_id = ?", session.getActivitySessionId());
+        oneSlotFixture();
         var old = createHttp(buyer, session.getActivitySessionId());
         var cancelled = requestHttp("/reservations/" + old.reservationId() + "/cancel", buyer);
         assertThat(cancelled.status()).isEqualTo(200);
@@ -427,7 +440,7 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
         String path = "/sessions/" + session.getActivitySessionId() + "/reservations";
         var first = async(() -> observed(holder, () -> requestHttp(path, winner)));
         await(holder.reached);
-        var waiter = new Probe(); waiter.attemptSuffix = ".initializeForPublishedFreeSession"; waiter.reached = gate();
+        var waiter = new Probe(); waiter.attemptSuffix = ".takeOne"; waiter.reached = gate();
         var second = async(() -> observed(waiter, () -> requestHttp(path, loser)));
         try {
             await(waiter.reached); awaitDatabaseLockWait(waiter.connectionId, holder.connectionId, "free_session_quota");
@@ -448,6 +461,41 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
         evidence("day9-at03-public-pool-" + (formerOwnerWins ? "former-owner" : "other-account"),
                 Map.of("cancelledHistory", history, "remainingAfterCancel", 1, "remainingAfterCompetition", 0,
                         "formerOwnerWon", formerOwnerWins, "winner", won, "loser", lost, "invariants", "PASS"));
+    }
+
+    @Test void backfillOnlyRepairsSafeHolesAndNeverOverwritesCounters() throws Exception {
+        var first = session.getActivitySessionId();
+        var second = otherSession.getActivitySessionId();
+        Long third = jdbc.queryForObject("SELECT activity_session_id FROM activity_session WHERE activity_id=? AND activity_session_id NOT IN (?,?)",
+                Long.class, activity.getActivityId(), first, second);
+        var audit = java.nio.file.Files.readString(java.nio.file.Path.of("qa/tools/free-quota-audit.sql"));
+        var repair = java.nio.file.Files.readString(java.nio.file.Path.of("qa/tools/free-quota-backfill.sql"));
+        createHttp(buyer, first);
+        createHttp(buyer, second);
+        var cancelled = createHttp(buyer, third);
+        asUser(buyer, () -> reservations.cancel(cancelled.reservationId()));
+        jdbc.update("DELETE FROM free_session_quota WHERE session_id IN (?,?)", second, third);
+        var before = jdbc.queryForList(audit);
+        assertThat(before).extracting(row -> row.get("classification"))
+                .containsExactly("OK", "ISOLATE_ACTIVE", "SAFE_MISSING");
+        mvc.perform(post("/sessions/{id}/reservations", third).header(HttpHeaders.AUTHORIZATION, bearer(buyer)))
+                .andExpect(status().isInternalServerError()).andExpect(jsonPath("$.code").value("RESERVATION_QUOTA_INCONSISTENT"));
+        assertThat(jdbc.update(repair)).isOne();
+        assertThat(jdbc.update(repair)).isZero();
+        assertThat(remaining(first)).isEqualTo(9);
+        assertThat(remaining(third)).isEqualTo(10);
+        var after = jdbc.queryForList(audit);
+        assertThat(after).extracting(row -> row.get("classification"))
+                .containsExactly("OK", "ISOLATE_ACTIVE", "OK");
+        mvc.perform(post("/sessions/{id}/reservations", second).header(HttpHeaders.AUTHORIZATION, bearer(otherPublisher)))
+                .andExpect(status().isInternalServerError()).andExpect(jsonPath("$.code").value("RESERVATION_QUOTA_INCONSISTENT"));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM free_session_quota WHERE session_id=?", Integer.class, second)).isZero();
+        jdbc.update("UPDATE free_session_quota SET capacity=11 WHERE session_id=?", first);
+        assertThat(jdbc.update(repair)).isZero();
+        assertThat(jdbc.queryForList(audit).getFirst().get("classification")).isEqualTo("ISOLATE_MISMATCH");
+        mvc.perform(post("/sessions/{id}/reservations", first).header(HttpHeaders.AUTHORIZATION, bearer(otherPublisher)))
+                .andExpect(status().isInternalServerError()).andExpect(jsonPath("$.code").value("RESERVATION_QUOTA_INCONSISTENT"));
+        evidence("stage3-historical-quotas", Map.of("before", before, "after", after));
     }
 
     private ReservationResponse createHttp(AppUser actor, Long sessionId) throws Exception {
@@ -531,7 +579,6 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
         long connectionId;
         String advanceSuffix; boolean advanceBefore; boolean advanced; LocalDateTime advanceTo;
         String beforeSql; CyclicBarrier ready;
-        boolean hideActiveReservation; boolean existingReservationHidden;
         final Map<String, Integer> mutationRows = new LinkedHashMap<>();
     }
 
@@ -555,10 +602,6 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
             Object result = invocation.proceed();
             if (result instanceof Integer affected && id.startsWith("com.limitactivitysystem.reservation.mapper.")) {
                 probe.mutationRows.put(id.substring(id.lastIndexOf('.') + 1), affected);
-            }
-            if (probe.hideActiveReservation && id.endsWith(".findActive")) {
-                probe.existingReservationHidden = !((List<?>) result).isEmpty();
-                return List.of();
             }
             if (probe.failSuffix != null && id.endsWith(probe.failSuffix)) { probe.injected = true; throw new InjectedReservationFailure(); }
             if (probe.advanceSuffix != null && !probe.advanceBefore && id.endsWith(probe.advanceSuffix)) {

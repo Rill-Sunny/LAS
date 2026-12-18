@@ -173,6 +173,9 @@ public class BusinessTelemetry {
         if (failure instanceof ProductException e) { return e.code().name(); }
         if (failure instanceof TicketOrderException e) { return e.getErrorCode().name(); }
         if (failure instanceof TicketRefundException e) { return e.getErrorCode().name(); }
+        if (failure instanceof com.limitactivitysystem.ticketorder.exception.PaymentAdmissionException rejection) {
+            return rejection.code().name();
+        }
         if (failure instanceof com.limitactivitysystem.ticketorder.exception.PaymentConcurrencyException) {
             return com.limitactivitysystem.ticketorder.exception.PaymentConcurrencyException.CODE;
         }

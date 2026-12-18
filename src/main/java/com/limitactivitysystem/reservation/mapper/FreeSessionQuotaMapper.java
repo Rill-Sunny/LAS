@@ -7,15 +7,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Mapper
 public interface FreeSessionQuotaMapper {
-    @Insert("""
-            INSERT INTO free_session_quota(session_id, capacity, remaining)
-            SELECT s.activity_session_id, s.capacity, s.capacity
-            FROM activity_session s JOIN activity a ON a.activity_id = s.activity_id
-            WHERE s.activity_session_id = #{sessionId} AND a.type = 'FREE' AND a.status = 'PUBLISHED'
-            ON DUPLICATE KEY UPDATE session_id = free_session_quota.session_id
-            """)
+    /** Draft sessions are immutable while the publisher holds the activity root lock. */
+    @Insert("INSERT INTO free_session_quota(session_id, capacity, remaining) VALUES(#{id}, #{capacity}, #{capacity})")
     @Transactional(propagation = Propagation.MANDATORY)
-    int initializeForPublishedFreeSession(@Param("sessionId") Long sessionId);
+    int createForPublication(@Param("id") Long sessionId, @Param("capacity") int capacity);
 
     @Select("SELECT session_id, capacity, remaining FROM free_session_quota WHERE session_id = #{sessionId} FOR UPDATE")
     @Results({@Result(column = "session_id", property = "sessionId", id = true),
@@ -24,9 +19,9 @@ public interface FreeSessionQuotaMapper {
     @Transactional(propagation = Propagation.MANDATORY)
     FreeSessionQuota findBySessionIdForUpdate(@Param("sessionId") Long sessionId);
 
-    @Update("UPDATE free_session_quota SET remaining = remaining - 1 WHERE session_id = #{sessionId} AND remaining > 0")
+    @Update("UPDATE free_session_quota SET remaining = remaining - 1 WHERE session_id = #{sessionId} AND capacity = #{capacity} AND remaining > 0")
     @Transactional(propagation = Propagation.MANDATORY)
-    int takeOne(@Param("sessionId") Long sessionId);
+    int takeOne(@Param("sessionId") Long sessionId, @Param("capacity") int capacity);
 
     @Update("UPDATE free_session_quota SET remaining = remaining + 1 WHERE session_id = #{sessionId} AND remaining < capacity")
     @Transactional(propagation = Propagation.MANDATORY)

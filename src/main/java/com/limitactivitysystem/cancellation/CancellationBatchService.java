@@ -43,7 +43,14 @@ public class CancellationBatchService {
     }
     @Transactional(propagation=Propagation.REQUIRES_NEW,isolation=Isolation.READ_COMMITTED)
     public CancellationMapper.Item claim() {
-        var item=mapper.next(); if(item==null)return null;
+        return acquire(mapper.next());
+    }
+    @Transactional(propagation=Propagation.REQUIRES_NEW,isolation=Isolation.READ_COMMITTED)
+    public CancellationMapper.Item claimOne(long id) {
+        return acquire(mapper.due(id));
+    }
+    private CancellationMapper.Item acquire(CancellationMapper.Item item) {
+        if(item==null)return null;
         if(item.retryCount()>=5) {
             mapper.fail(item.itemId(),item.claimToken(),"FAILED","Lease expired after maximum attempts; explicit retry required");
             return item;

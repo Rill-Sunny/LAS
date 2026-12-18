@@ -32,6 +32,9 @@ public class RequestLoggingFilter extends OncePerRequestFilter {
         boolean failed = false;
         MDC.put("requestId", requestId);
         response.setHeader("X-Request-ID", requestId);
+        if (request.getRequestURI().startsWith("/ticket-orders/") && request.getRequestURI().endsWith("/pay")) {
+            PaymentRequestTiming.start();
+        }
         try {
             filterChain.doFilter(request, response);
         } catch (IOException | ServletException | RuntimeException | Error exception) {
@@ -40,6 +43,7 @@ public class RequestLoggingFilter extends OncePerRequestFilter {
         } finally {
             try {
                 int status = failed && !response.isCommitted() ? 500 : response.getStatus();
+                PaymentRequestTiming.finish(status, started);
                 // Log only metadata. Never log query strings, headers, bodies, or exceptions here.
                 log.atInfo().addKeyValue("businessOperation", "http.request")
                         .addKeyValue("duration", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))

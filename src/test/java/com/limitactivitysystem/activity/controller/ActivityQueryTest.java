@@ -137,7 +137,7 @@ class ActivityQueryTest {
         AppUser user = new AppUser();
         user.setId(1L);
         user.setRole(role);
-        given(userMapper.findById(1L)).willReturn(user);
+        given(userMapper.findForJwt(1L)).willReturn(user);
         String bearer = "Bearer " + JwtTestTokens.token(jwtEncoder, 1L, role);
         mvc.perform(get("/activities").header(HttpHeaders.AUTHORIZATION, bearer))
                 .andExpect(status().isOk());

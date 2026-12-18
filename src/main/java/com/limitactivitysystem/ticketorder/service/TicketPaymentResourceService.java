@@ -1,6 +1,7 @@
 package com.limitactivitysystem.ticketorder.service;
 
 import com.limitactivitysystem.activity.mapper.SessionZoneMapper;
+import com.limitactivitysystem.observability.PaymentTiming;
 import com.limitactivitysystem.ticketorder.exception.TicketOrderErrorCode;
 import com.limitactivitysystem.ticketorder.exception.TicketOrderException;
 import com.limitactivitysystem.ticketorder.mapper.UserSessionPurchaseMapper;
@@ -28,6 +29,7 @@ public class TicketPaymentResourceService {
                                     @Positive int quantity, @Positive int purchaseLimit) {
         purchases.ensureExists(userId, sessionId);
         if (purchases.tryIncrease(userId, sessionId, quantity, purchaseLimit) != 1) {
+            PaymentTiming.purchaseLimit();
             throw new TicketOrderException(TicketOrderErrorCode.PURCHASE_LIMIT_EXCEEDED,
                     "Current valid ticket count would exceed the session purchase limit");
         }

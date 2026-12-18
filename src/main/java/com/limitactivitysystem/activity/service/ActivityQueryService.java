@@ -26,6 +26,10 @@ public class ActivityQueryService {
         return activityMapper.findPublished().stream().map(ActivityResponse::from).toList();
     }
 
+    public List<ActivityResponse> listPublished(Long before, int limit) {
+        return activityMapper.publishedPage(before, limit).stream().map(ActivityResponse::from).toList();
+    }
+
     public ActivityResponse getPublished(Long id) {
         ActivityResponse response = cache.get("las:activity:" + id, ActivityResponse.class, () -> {
             Activity activity = activityMapper.findPublishedById(id);

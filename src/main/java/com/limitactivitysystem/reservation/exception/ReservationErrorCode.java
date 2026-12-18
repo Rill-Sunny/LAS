@@ -19,6 +19,7 @@ public enum ReservationErrorCode {
     RESERVATION_NOT_FOUND(HttpStatus.NOT_FOUND),
     RESERVATION_ACCESS_DENIED(HttpStatus.FORBIDDEN),
     RESERVATION_NOT_ACTIVE(HttpStatus.CONFLICT),
+    RESERVATION_QUOTA_INCONSISTENT(HttpStatus.INTERNAL_SERVER_ERROR),
     RESERVATION_CONFLICT(HttpStatus.CONFLICT);
 
     private final HttpStatus httpStatus;

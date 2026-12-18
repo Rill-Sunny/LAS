@@ -46,7 +46,19 @@ public class QualificationGuardService {
         return Collections.unmodifiableMap(versions);
     }
 
-    /** Records a committed-set mutation after a valid Ticket is issued or refunded. */
+    /** Only payments can advance without reading. Later failures roll back the whole transaction. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void lockAndAdvanceForPayment(Long userId, Long activityId) {
+        if (userId == null || userId <= 0 || activityId == null || activityId <= 0) {
+            throw new IllegalArgumentException("Positive user and activity IDs are required");
+        }
+        int changed = guards.lockAndAdvanceForPayment(userId, activityId);
+        if (changed != 1 && changed != 2) {
+            throw new IllegalStateException("Qualification guard version could not advance");
+        }
+    }
+
+    /** Refund events carry the new version of a previously locked guard. */
     @Transactional(propagation = Propagation.MANDATORY)
     public long advanceVersion(Long userId, Long activityId) {
         if (guards.advanceVersion(userId, activityId) != 1) {

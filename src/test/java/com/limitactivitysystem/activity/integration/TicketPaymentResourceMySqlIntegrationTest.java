@@ -100,6 +100,7 @@ class TicketPaymentResourceMySqlIntegrationTest extends PaymentResourceTestSuppo
                 () -> orders.findByIdForUpdate(order.getOrderId()), () -> zoneMapper.findByIdForUpdate(zone.getZoneId()),
                 () -> purchases.ensureExists(buyer.getId(), session.getActivitySessionId()),
                 () -> purchases.tryIncrease(buyer.getId(), session.getActivitySessionId(), 1, 4),
+                () -> zoneMapper.decreaseStockForSession(zone.getZoneId(), session.getActivitySessionId(), 1),
                 () -> zoneMapper.decreaseStock(zone.getZoneId(), 1), () -> seatMapper.occupySeat(seatId, zone.getZoneId()),
                 () -> resources.occupyPurchaseQuota(buyer.getId(), session.getActivitySessionId(), 1, 4))) {
             assertThatThrownBy(operation::run).isInstanceOf(IllegalTransactionStateException.class);
@@ -176,6 +177,11 @@ class TicketPaymentResourceMySqlIntegrationTest extends PaymentResourceTestSuppo
     void stockConditionalUpdateRejectsOverdrawGiftAndNonPositiveQuantity(int remains, int quantity, String type, int affected, int expected) {
         jdbc.update("UPDATE session_zone SET remains_amount = ?, zone_type = ?, price = ? WHERE zone_id = ?",
                 remains, type, type.equals("GIFT") ? 0 : 10, zone.getZoneId());
+        assertThat(tx(() -> zoneMapper.decreaseStockForSession(zone.getZoneId(), Long.MAX_VALUE, quantity))).isZero();
+        assertThat(tx(() -> zoneMapper.decreaseStockForSession(zone.getZoneId(), session.getActivitySessionId(), quantity)))
+                .isEqualTo(affected);
+        assertThat(zoneMapper.findById(zone.getZoneId()).getRemainsAmount()).isEqualTo(expected);
+        jdbc.update("UPDATE session_zone SET remains_amount = ? WHERE zone_id = ?", remains, zone.getZoneId());
         assertThat(tx(() -> zoneMapper.decreaseStock(zone.getZoneId(), quantity))).isEqualTo(affected);
         assertThat(zoneMapper.findById(zone.getZoneId()).getRemainsAmount()).isEqualTo(expected);
     }

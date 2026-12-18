@@ -14,12 +14,17 @@ public class OutboxClaimService {
 
     public OutboxClaimService(OutboxEventMapper events) { this.events = events; }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public List<OutboxEvent> claimBatch(int batchSize, int maxAttempts, int leaseSeconds) {
-        events.failExhaustedLeases(maxAttempts);
-        List<OutboxEvent> due = events.findClaimable(batchSize, maxAttempts);
-        List<OutboxEvent> claimed = new ArrayList<>(due.size());
-        for (OutboxEvent event : due) {
+        List<OutboxEvent> claimed = new ArrayList<>();
+        for (String id : events.candidates(Math.multiplyExact(2, batchSize), maxAttempts)) {
+            if (claimed.size() == batchSize) break;
+            OutboxEvent event = events.lockCandidate(id, maxAttempts);
+            if (event == null) continue;
+            if (event.getAttempts() >= maxAttempts) {
+                events.failExhaustedLease(id, maxAttempts);
+                continue;
+            }
             String leaseToken = UUID.randomUUID().toString();
             if (events.claim(event.getEventId(), leaseToken, leaseSeconds, maxAttempts) == 1) {
                 event.setStatus("CLAIMED");
@@ -29,6 +34,11 @@ public class OutboxClaimService {
             }
         }
         return List.copyOf(claimed);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean renewForSend(OutboxEvent event, int seconds) {
+        return events.renew(event.getEventId(), event.getLeaseToken(), seconds) == 1;
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)

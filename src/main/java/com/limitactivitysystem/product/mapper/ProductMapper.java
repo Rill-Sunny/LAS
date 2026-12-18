@@ -22,8 +22,35 @@ public interface ProductMapper {
     Product lock(@Param("id") Long id);
     @Select("SELECT product_id FROM product WHERE publisher_id=#{id} ORDER BY product_id")
     List<Long> ownedIds(@Param("id") Long id);
-    @Select("SELECT product_id FROM product WHERE activity_id=#{id} AND status='ON_SALE' ORDER BY product_id")
-    List<Long> publicIds(@Param("id") Long id);
+    record PublicVersion(Long id, long generation) { }
+
+    @Select("""
+            <script>
+            SELECT p.product_id, COALESCE(g.generation,0)
+            FROM product p JOIN activity a ON a.activity_id=p.activity_id AND a.publisher_id=p.publisher_id
+            LEFT JOIN cache_generation g ON g.cache_identity=CONCAT('las:product:',p.product_id)
+            WHERE p.activity_id=#{id} AND p.status='ON_SALE' AND a.status IN ('PUBLISHED','FINISHED')
+              AND (p.qualification_type != 'TICKET_REQUIRED' OR a.type='PAID')
+              AND (p.qualification_session_id IS NULL OR EXISTS (
+                    SELECT 1 FROM activity_session s WHERE s.activity_session_id=p.qualification_session_id
+                      AND s.activity_id=p.activity_id))
+              AND p.product_id &gt; #{after}
+            ORDER BY p.product_id
+            <if test="limit != null">LIMIT #{limit}</if>
+            </script>
+            """)
+    List<PublicVersion> publicVersions(@Param("id") Long id, @Param("after") long after, @Param("limit") Integer limit);
+
+    @Select("<script>SELECT "+PRODUCT_COLUMNS+" FROM product WHERE activity_id=#{id} AND status='ON_SALE' "
+            +"AND product_id IN <foreach collection='ids' item='i' open='(' separator=',' close=')'>#{i}</foreach>"
+            +" ORDER BY product_id</script>")
+    List<Product> publicProducts(@Param("id") Long id, @Param("ids") List<Long> ids);
+
+    @Select("<script>SELECT "+SKU_COLUMNS+" FROM sku WHERE status='ACTIVE' AND product_id IN "
+            +"<foreach collection='ids' item='i' open='(' separator=',' close=')'>#{i}</foreach>"
+            +" ORDER BY product_id, sku_id</script>")
+    List<Sku> activeSkus(@Param("ids") List<Long> ids);
+
     @Insert("""
             INSERT INTO product(publisher_id,activity_id,name,description,qualification_type,qualification_scope,
                 qualification_session_id,refund_policy_template,purchase_limit)

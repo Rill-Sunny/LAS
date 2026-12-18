@@ -60,6 +60,15 @@ public interface ActivityMapper {
     @Select("""
             SELECT activity_id, publisher_id, name, description, type, status, open_time, close_time
             FROM activity
+            WHERE status = 'PUBLISHED' AND (#{before,jdbcType=BIGINT} IS NULL OR activity_id < #{before,jdbcType=BIGINT})
+            ORDER BY activity_id DESC LIMIT #{limit}
+            """)
+    @ResultMap("activityResultMap")
+    List<Activity> publishedPage(@Param("before") Long before, @Param("limit") int limit);
+
+    @Select("""
+            SELECT activity_id, publisher_id, name, description, type, status, open_time, close_time
+            FROM activity
             WHERE activity_id = #{id}
               AND status IN ('PUBLISHED','CANCELLED')
             """)

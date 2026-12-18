@@ -80,12 +80,14 @@ class SecurityAccessTest {
         buyer.setId(1L);
         buyer.setUsername("feng");
         buyer.setPasswordHash("stored-password-hash");
+        given(appUserMapper.findForJwt(1L)).willReturn(buyer);
         given(appUserMapper.findById(1L)).willReturn(buyer);
 
         AppUser publisher = new AppUser();
         publisher.setId(2L);
         publisher.setUsername("host");
         publisher.setRole("PUBLISHER");
+        given(appUserMapper.findForJwt(2L)).willReturn(publisher);
         given(appUserMapper.findById(2L)).willReturn(publisher);
     }
 
@@ -345,7 +347,8 @@ class SecurityAccessTest {
         AppUser disabledUser = new AppUser();
         disabledUser.setId(1L);
         disabledUser.setStatus("DISABLED");
-        given(appUserMapper.findById(1L)).willReturn(buyer, disabledUser);
+        given(appUserMapper.findForJwt(1L)).willReturn(buyer);
+        given(appUserMapper.findById(1L)).willReturn(disabledUser);
 
         mvc.perform(get("/users/me").header(HttpHeaders.AUTHORIZATION, authorization("USER")))
                 .andExpect(unauthorized());
@@ -353,7 +356,8 @@ class SecurityAccessTest {
 
     @Test
     void providerRejectsUserRemovedAfterRequestAuthentication() throws Exception {
-        given(appUserMapper.findById(1L)).willReturn(buyer, (AppUser) null);
+        given(appUserMapper.findForJwt(1L)).willReturn(buyer);
+        given(appUserMapper.findById(1L)).willReturn((AppUser) null);
 
         mvc.perform(get("/users/me").header(HttpHeaders.AUTHORIZATION, authorization("USER")))
                 .andExpect(unauthorized());

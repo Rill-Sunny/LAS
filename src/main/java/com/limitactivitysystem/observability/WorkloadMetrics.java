@@ -74,14 +74,6 @@ public class WorkloadMetrics {
     @ConditionalOnProperty(name = "observability.workload.enabled", havingValue = "true")
     static class Scheduler {
         @Bean
-        @org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean(name = "taskScheduler")
-        ThreadPoolTaskScheduler taskScheduler() {
-            var scheduler = new ThreadPoolTaskScheduler();
-            scheduler.setPoolSize(1); scheduler.setThreadNamePrefix("business-scheduler-");
-            scheduler.setRemoveOnCancelPolicy(true); return scheduler;
-        }
-
-        @Bean
         ThreadPoolTaskScheduler observabilityScheduler() {
             var scheduler = new ThreadPoolTaskScheduler();
             scheduler.setPoolSize(1); scheduler.setThreadNamePrefix("observability-");

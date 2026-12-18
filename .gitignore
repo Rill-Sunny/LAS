@@ -69,5 +69,12 @@ Thumbs.db
 Desktop.ini
 
 ### docs ###
-qa/verification/
+qa/
 backups/
+docs/
+target/
+项目面试路径.md
+engineRule.md
+toPolishList.md
+AGENTS.md
+technical-showcase.md

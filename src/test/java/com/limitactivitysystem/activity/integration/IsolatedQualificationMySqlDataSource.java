@@ -32,7 +32,8 @@ final class IsolatedQualificationMySqlDataSource extends HikariDataSource {
                 "V11__freeze_product_after_sales.sql", "V12__separate_after_sale_inspection_and_resalability.sql",
                 "V13__create_cache_invalidation_tasks.sql", "V14__add_transactional_outbox_and_notification_processing.sql",
                 "V15__add_admin_role_for_outbox_replay.sql", "V16__add_ticket_qualification_after_sale_tasks.sql",
-                "V17__add_session_reschedule_history.sql", "V18__add_cancellation_batches.sql")
+                "V17__add_session_reschedule_history.sql", "V18__add_cancellation_batches.sql",
+                "V19__activity_product_cache_cleanup.sql", "V20__order_available_seat_candidates.sql")
                 .stream().map(name -> "db/migration/" + name).toList());
     }
 

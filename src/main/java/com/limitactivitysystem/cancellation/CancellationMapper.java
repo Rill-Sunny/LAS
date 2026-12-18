@@ -70,6 +70,15 @@ public interface CancellationMapper {
     @Select(ITEM+"WHERE item_id=#{id} FOR UPDATE")
     @Options(flushCache=Options.FlushCachePolicy.TRUE,useCache=false) Item lockItem(long id);
     @Select(ITEM+"WHERE batch_id=#{batch} AND item_id>#{after} ORDER BY item_id LIMIT 100") List<Item> items(long batch,long after);
+    // Interleave batches. A hint never grants ownership, even when another instance
+    // has finished, failed or renewed an item since this snapshot was taken.
+    String DUE = " ((status IN ('PENDING','RETRY_PENDING') AND next_attempt_at<=CURRENT_TIMESTAMP(3))"
+            + " OR (status='PROCESSING' AND lease_until<=CURRENT_TIMESTAMP(3))) ";
+    @Select("SELECT item_id FROM cancellation_batch_item WHERE " + DUE
+            + " ORDER BY ROW_NUMBER() OVER (PARTITION BY batch_id ORDER BY item_id),item_id LIMIT 100")
+    List<Long> candidates();
+    @Select(ITEM + "WHERE item_id=#{id} AND " + DUE + " FOR UPDATE SKIP LOCKED")
+    @Options(flushCache=Options.FlushCachePolicy.TRUE,useCache=false) Item due(long id);
     @Select(ITEM+"WHERE ((status IN ('PENDING','RETRY_PENDING') AND next_attempt_at<=CURRENT_TIMESTAMP(3)) OR (status='PROCESSING' AND lease_until<CURRENT_TIMESTAMP(3))) ORDER BY item_id LIMIT 1 FOR UPDATE SKIP LOCKED")
     @Options(flushCache=Options.FlushCachePolicy.TRUE,useCache=false) Item next();
     @Update("""

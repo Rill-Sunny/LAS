@@ -91,6 +91,61 @@ class AutoSeatAllocatorTest {
                         .isEqualTo(code));
     }
 
+    @Test void differentialSelectionMatchesFullSortAcrossOrdersAndZones() {
+        var random = new java.util.Random(20261216L);
+        for (int layout = 0; layout < 1500; layout++) {
+            var used = new java.util.HashSet<Long>();
+            for (long zone = 1; zone <= 2; zone++) {
+                var seats = new java.util.ArrayList<SessionSeat>();
+                int width = 1 + random.nextInt(25);
+                for (int n = 0; n < width * 4; n++) {
+                    var seat = seat(zone * 1000 + n, n / width + 1, n % width + 1, 1 + random.nextInt(4));
+                    seat.setZoneId(zone);
+                    if (random.nextInt(5) == 0) { seat.setAllocationStatus("SOLD"); }
+                    seats.add(seat);
+                }
+                java.util.Collections.shuffle(seats, random);
+                var ordered = seats.stream().filter(s -> "AVAILABLE".equals(s.getAllocationStatus()))
+                        .sorted(java.util.Comparator.comparing(SessionSeat::getAllocationPriority)
+                                .thenComparing(SessionSeat::getRowNo).thenComparing(SessionSeat::getSeatNo)
+                                .thenComparing(SessionSeat::getSeatId)).toList();
+                var pages = allocator.new Candidates((offset, limit) ->
+                        ordered.subList(offset, Math.min(offset + limit, ordered.size())), false);
+                for (int item = 0; item < 3; item++) {
+                    int quantity = 1 + random.nextInt(7);
+                    boolean scatter = random.nextBoolean();
+                    var remaining = seats.stream().filter(s -> !used.contains(s.getSeatId())).toList();
+                    List<SessionSeat> expected;
+                    try {
+                        expected = allocator.select(remaining, quantity, scatter);
+                    } catch (TicketOrderException ex) {
+                        assertThatThrownBy(() -> pages.select(quantity, scatter, used))
+                                .as("layout %d, zone %d, item %d", layout, zone, item)
+                                .isInstanceOfSatisfying(TicketOrderException.class,
+                                        failure -> assertThat(failure.getErrorCode()).isEqualTo(ex.getErrorCode()));
+                        break;
+                    }
+                    assertThat(pages.select(quantity, scatter, used))
+                            .as("layout %d, zone %d, item %d", layout, zone, item)
+                            .extracting(SessionSeat::getSeatId)
+                            .containsExactlyElementsOf(expected.stream().map(SessionSeat::getSeatId).toList());
+                    expected.forEach(s -> used.add(s.getSeatId()));
+                }
+            }
+        }
+    }
+
+    @Test void lowerPriorityNeighbourBeyondTwoPagesBeatsCompleteLaterStartsAndScatter() {
+        var ordered = new java.util.ArrayList<SessionSeat>();
+        ordered.add(seat(1, 1, 1, 1));
+        for (int n = 1; n <= 52; n++) { ordered.add(seat(10 + n, 2, n, 2)); }
+        ordered.add(seat(2, 1, 2, 3));
+        var pages = allocator.new Candidates((offset, limit) ->
+                ordered.subList(offset, Math.min(offset + limit, ordered.size())), false);
+        assertThat(pages.select(2, true, java.util.Set.of())).extracting(SessionSeat::getSeatId)
+                .containsExactly(1L, 2L);
+    }
+
     private SessionSeat seat(long id, int row, int number, int priority) {
         SessionSeat seat = new SessionSeat();
         seat.setSeatId(id); seat.setZoneId(10L); seat.setRowNo(row); seat.setSeatNo(number);

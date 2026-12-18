@@ -110,9 +110,10 @@ class CacheMetricsTest {
             return List.of(mapper.mapRow(row, 0));
         });
         when(jdbc.update(anyString(), any(Object[].class))).thenReturn(1);
+
         org.mockito.Mockito.doThrow(new RedisSystemException("Redis stopped", new IllegalStateException("offline")))
                 .when(redis).invalidate("las:product:8321", 9L);
-        var delivery = new CacheInvalidationDelivery(jdbc, redis, new CacheMetrics(registry), 20);
+        var delivery = new CacheInvalidationDelivery(new CacheInvalidationQueue(jdbc), redis, new CacheMetrics(registry), 20);
 
         delivery.retryPending();
 

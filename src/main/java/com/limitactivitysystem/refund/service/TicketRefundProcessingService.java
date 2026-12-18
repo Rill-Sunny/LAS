@@ -97,11 +97,14 @@ public class TicketRefundProcessingService {
         if (discovered == null) { throw new TicketRefundException(REFUND_NOT_FOUND, "Refund request not found"); }
         com.limitactivitysystem.observability.BusinessTelemetry.refundPolicy(discovered.getRefundPolicy());
         requireBuyer(buyerId, discovered.getBuyerId());
-        // Discovery does not lock the request. All payment/refund writers acquire Order first.
-        var order = orders.findByIdForUpdate(discovered.getOrderId());
+        // SUCCEEDED is terminal. A committed replay never changes tickets, quotas or outbox.
+        // Writers (including cancellation) still acquire Order X before locking the request.
+        boolean replay = !cancellation && "SUCCEEDED".equals(discovered.getStatus());
+        var order = replay ? orders.findById(discovered.getOrderId())
+                : orders.findByIdForUpdate(discovered.getOrderId());
         if (order == null) { throw new TicketRefundException(REFUND_ORDER_NOT_FOUND, "Ticket order not found"); }
         requireBuyer(buyerId, order.getBuyerId());
-        var request = refunds.findByIdForUpdate(refundId);
+        var request = replay ? discovered : refunds.findByIdForUpdate(refundId);
         if (request == null) { throw new TicketRefundException(REFUND_NOT_FOUND, "Refund request not found"); }
         requireBuyer(buyerId, request.getBuyerId());
         require(order.getOrderId().equals(request.getOrderId()), "Refund order reference changed");

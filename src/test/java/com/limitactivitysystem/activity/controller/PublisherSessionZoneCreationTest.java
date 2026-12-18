@@ -83,9 +83,11 @@ class PublisherSessionZoneCreationTest {
         publisher = new AppUser();
         publisher.setId(2L);
         publisher.setRole("PUBLISHER");
+        given(userMapper.findForJwt(2L)).willReturn(publisher);
         given(userMapper.findById(2L)).willReturn(publisher);
         AppUser buyer = new AppUser();
         buyer.setId(1L);
+        given(userMapper.findForJwt(1L)).willReturn(buyer);
         given(userMapper.findById(1L)).willReturn(buyer);
 
         ActivitySession session = new ActivitySession();
@@ -294,7 +296,8 @@ class PublisherSessionZoneCreationTest {
         disabled.setId(2L);
         disabled.setRole("PUBLISHER");
         disabled.setStatus("DISABLED");
-        given(userMapper.findById(2L)).willReturn(publisher, disabled);
+        given(userMapper.findForJwt(2L)).willReturn(publisher);
+        given(userMapper.findById(2L)).willReturn(disabled);
         performCreate(validRequest(), 401);
         verifyNoInteractions(sessionMapper, activityMapper, zoneMapper);
         verify(connection).rollback();
@@ -304,7 +307,8 @@ class PublisherSessionZoneCreationTest {
     void serviceRejectsRoleRevokedAfterAuthentication() throws Exception {
         AppUser revoked = new AppUser();
         revoked.setId(2L);
-        given(userMapper.findById(2L)).willReturn(publisher, revoked);
+        given(userMapper.findForJwt(2L)).willReturn(publisher);
+        given(userMapper.findById(2L)).willReturn(revoked);
         performCreate(validRequest(), 403);
         verifyNoInteractions(sessionMapper, activityMapper, zoneMapper);
         verify(connection).rollback();

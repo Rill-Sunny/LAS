@@ -25,7 +25,7 @@ $image=Invoke-Program docker @('image','inspect',$lab.context.image,'--format','
 $labels=$image.Output|ConvertFrom-Json
 Assert-Lab ($labels.'org.opencontainers.image.revision' -eq $lab.context.sourceCommit) 'Image source label differs from lab context'
 Assert-Lab ((Lab-Sql $lab 'SELECT VERSION();') -eq '8.4.11') 'Wrong MySQL version'
-Assert-Lab ((Lab-Sql $lab 'SELECT COUNT(*) FROM flyway_schema_history WHERE success=1;') -eq '18') 'Missing migration'
+Assert-Lab ((Lab-Sql $lab 'SELECT COUNT(*) FROM flyway_schema_history WHERE success=1;') -eq '20') 'Missing migration'
 Assert-Lab ((Lab-Sql $lab "SELECT COUNT(*) FROM information_schema.table_constraints WHERE constraint_schema=DATABASE() AND constraint_type='FOREIGN KEY';") -eq '0') 'Unexpected physical foreign key'
 Save-Lab (Join-Path $output 'version.json') @{sourceCommit=$lab.context.sourceCommit;labels=$labels;java=(Lab-Compose $lab @('exec','-T','app-a','java','--version'));mysql='8.4.11';migrations=(Lab-Sql $lab 'SELECT version,checksum,success FROM flyway_schema_history ORDER BY installed_rank;');physicalForeignKeys=0}
 
@@ -81,7 +81,7 @@ if(-not $ObserveOnly){
         Save-Lab (Join-Path $output 'persistence.json') @{tables=$before.Count;databaseDifferences=0;restoreDatabase=$restore;redisMarkerRetained=$true;rabbitQueueDurable=$true;rabbitMessages=$queueHolder.value.messages;volumesDeleted=$false}
         # Re-run the same image's migration command: validate existing checksums, no new DDL.
         [void](Lab-Compose $lab @('run','--rm','--no-deps','migrate'))
-        Assert-Lab ((Lab-Sql $lab 'SELECT COUNT(*) FROM flyway_schema_history WHERE success=1;') -eq '18') 'Repeated Flyway run changed history'
+        Assert-Lab ((Lab-Sql $lab 'SELECT COUNT(*) FROM flyway_schema_history WHERE success=1;') -eq '20') 'Repeated Flyway run changed history'
         Invoke-RestMethod ($lab.broker+'/api/queues/%2F/'+$marker) -Method Delete -Headers $brokerHeaders|Out-Null
     }finally{[void](Lab-Compose $lab @('up','-d','--pull','never','--no-build','app-a','app-b'));Ready}
 }

@@ -1,5 +1,6 @@
 package com.limitactivitysystem.security;
 
+import com.limitactivitysystem.observability.PaymentRequestTiming;
 import com.limitactivitysystem.identity.mapper.AppUserMapper;
 import com.limitactivitysystem.identity.model.AppUser;
 import org.springframework.core.convert.converter.Converter;
@@ -31,7 +32,10 @@ public class AppUserJwtAuthenticationConverter implements Converter<Jwt, Abstrac
             throw new InvalidBearerTokenException("Invalid bearer token");
         }
 
-        AppUser user = appUserMapper.findById(userId);
+        AppUser user;
+        PaymentRequestTiming.authenticating(true);
+        try { user = appUserMapper.findForJwt(userId); }
+        finally { PaymentRequestTiming.authenticating(false); }
         Object role = jwt.getClaims().get("role");
         if (user == null || !"ACTIVE".equals(user.getStatus())
                 || !("USER".equals(role) || "PUBLISHER".equals(role) || "ADMIN".equals(role))

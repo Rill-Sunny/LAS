@@ -10,6 +10,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.security.core.AuthenticationException;
+import com.limitactivitysystem.ticketorder.exception.PaymentAdmissionException;
 import org.springframework.stereotype.Component;
 
 import java.util.EnumMap;
@@ -19,7 +20,7 @@ import java.util.concurrent.TimeUnit;
 @Component
 public class PaymentTelemetry {
     public enum FailureReason {
-        ORDER_EXPIRED, QUALIFICATION_DENIED, PURCHASE_LIMIT, INVENTORY, SEAT_CONFLICT, BUSINESS_REJECTED, TECHNICAL_ERROR
+        ORDER_EXPIRED, QUALIFICATION_DENIED, PURCHASE_LIMIT, INVENTORY, SEAT_CONFLICT, BUSINESS_REJECTED, RATE_LIMITED, CAPACITY_REJECTED, TECHNICAL_ERROR
     }
     private static final Logger log = LoggerFactory.getLogger(PaymentTelemetry.class);
     private final Counter success;
@@ -27,8 +28,14 @@ public class PaymentTelemetry {
     private final Timer duration;
     private final Map<PaymentConcurrencyException.Reason, Counter> retries = new EnumMap<>(PaymentConcurrencyException.Reason.class);
     private final Timer retryDuration;
+    private final MeterRegistry registry;
+
+    public PaymentTiming startAttempt(Long orderId, int attempt) {
+        return new PaymentTiming(registry, orderId, attempt);
+    }
 
     public PaymentTelemetry(MeterRegistry registry) {
+        this.registry = registry;
         success = registry.counter("payment.success");
         for (FailureReason reason : FailureReason.values()) {
             failures.put(reason, registry.counter("payment.failure", "reason", reason.name()));
@@ -67,6 +74,9 @@ public class PaymentTelemetry {
     }
 
     private FailureReason classify(Throwable failure) {
+        if (failure instanceof PaymentAdmissionException refusal) {
+            return FailureReason.valueOf(refusal.code().name());
+        }
         if (failure instanceof QualificationDeniedException) { return FailureReason.QUALIFICATION_DENIED; }
         if (failure instanceof TicketOrderException business) {
             return switch (business.getErrorCode()) {

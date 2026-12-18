@@ -14,7 +14,6 @@ import com.limitactivitysystem.product.model.Product;
 import com.limitactivitysystem.product.model.ProductOrder;
 import com.limitactivitysystem.product.model.ProductOrderItem;
 import com.limitactivitysystem.product.model.Sku;
-import com.limitactivitysystem.product.service.ProductQualificationService;
 import com.limitactivitysystem.qualification.service.QualificationGuardService;
 import com.limitactivitysystem.security.CurrentUserProvider;
 import com.limitactivitysystem.ticketorder.mapper.DatabaseTimeMapper;
@@ -69,7 +68,7 @@ public class ProductPaymentTransactionService {
         checkDeadline(order);
 
         List<ProductOrderItem> items = orders.findItems(orderId);
-        validateItems(order, items);
+        var bySku = validateItems(order, items);
         TreeSet<Long> userIds = new TreeSet<>(List.of(order.getBuyerId(), order.getPublisherId()));
         Map<Long, com.limitactivitysystem.identity.model.AppUser> lockedUsers = new HashMap<>();
         for (Long id : userIds) { lockedUsers.put(id, users.findByIdForShare(id)); }
@@ -89,7 +88,7 @@ public class ProductPaymentTransactionService {
 
         // Recheck today's qualification while the lifecycle, configuration and guard rows remain locked.
         for (Product product : lockedProducts.values()) {
-            var result = qualification.check(buyerId, product.productId());
+            var result = qualification.checkLocked(buyerId, product);
             if (!result.allowed()) {
                 throw failure(PRODUCT_QUALIFICATION_DENIED, "Current user is no longer eligible to buy product " + product.productId());
             }
@@ -104,7 +103,7 @@ public class ProductPaymentTransactionService {
         }
 
         Map<Long, Integer> quantityByProduct = aggregate(items, ProductOrderItem::getProductId);
-        for (Map.Entry<Long, Integer> entry : new TreeMap<>(quantityByProduct).entrySet()) {
+        for (Map.Entry<Long, Integer> entry : quantityByProduct.entrySet()) {
             Product product = lockedProducts.get(entry.getKey());
             int quantity = entry.getValue();
             purchases.ensureExists(buyerId, product.productId());
@@ -114,30 +113,7 @@ public class ProductPaymentTransactionService {
             }
         }
 
-        Map<Long, Integer> quantityBySku = aggregate(items, ProductOrderItem::getSkuId);
-        Map<Long, Sku> lockedSkus = new TreeMap<>();
-        for (Long skuId : quantityBySku.keySet()) {
-            Sku sku = skus.findByIdForUpdate(skuId);
-            ProductOrderItem item = items.stream().filter(value -> skuId.equals(value.getSkuId())).findFirst().orElseThrow();
-            if (sku == null || !item.getProductId().equals(sku.productId()) || !"ACTIVE".equals(sku.status())) {
-                throw failure(SKU_NOT_PURCHASABLE, "An ordered SKU is no longer available for sale");
-            }
-            lockedSkus.put(skuId, sku);
-        }
-
-        List<ProductOrderOutOfStockException.UnavailableItem> unavailable = new ArrayList<>();
-        for (Map.Entry<Long, Integer> entry : quantityBySku.entrySet()) {
-            ProductOrderItem item = items.stream().filter(value -> entry.getKey().equals(value.getSkuId())).findFirst().orElseThrow();
-            Sku sku = lockedSkus.get(entry.getKey());
-            if (skus.decreaseStock(entry.getKey(), item.getProductId(), entry.getValue()) != 1) {
-                if (sku.remainsStock() < entry.getValue()) {
-                    unavailable.add(new ProductOrderOutOfStockException.UnavailableItem(entry.getKey(), entry.getValue(), sku.remainsStock(), "INSUFFICIENT_STOCK"));
-                } else {
-                    throw failure(SKU_NOT_PURCHASABLE, "An ordered SKU could not be updated");
-                }
-            }
-        }
-        if (!unavailable.isEmpty()) { throw new ProductOrderOutOfStockException(orderId, unavailable); }
+        acquireStock(orderId, bySku);
 
         checkDeadline(order);
         if (orders.markPaidIfPendingAndUnexpired(orderId) != 1) {
@@ -147,7 +123,36 @@ public class ProductPaymentTransactionService {
         // Reject and roll back if the PAID update itself crossed the database deadline.
         checkDeadline(order);
         ProductOrder paid = orders.findById(orderId);
-        return response(paid);
+        return ProductOrderCreationService.response(paid, items);
+    }
+
+    private void acquireStock(Long orderId, SortedMap<Long, ProductOrderItem> bySku) {
+        if (bySku.size() == 1) {
+            var item = bySku.get(bySku.firstKey());
+            int changed = skus.decreaseStock(item.getSkuId(), item.getProductId(), item.getQuantity());
+            if (changed == 1) return;
+            if (changed != 0) throw failure(SKU_NOT_PURCHASABLE, "Unexpected stock row count");
+            // Recheck the failed condition under lock, including stock restored by a concurrent refund.
+        }
+        // Lock in ascending SKU order. Detect all shortages before issuing any stock update.
+        List<ProductOrderOutOfStockException.UnavailableItem> unavailable = new ArrayList<>();
+        for (ProductOrderItem item : bySku.values()) {
+            Long skuId = item.getSkuId();
+            Sku sku = skus.findByIdForUpdate(skuId);
+            if (sku == null || !item.getProductId().equals(sku.productId()) || !"ACTIVE".equals(sku.status())) {
+                throw failure(SKU_NOT_PURCHASABLE, "An ordered SKU is no longer available for sale");
+            }
+            if (sku.remainsStock() < item.getQuantity()) {
+                unavailable.add(new ProductOrderOutOfStockException.UnavailableItem(
+                        skuId, item.getQuantity(), sku.remainsStock(), "INSUFFICIENT_STOCK"));
+            }
+        }
+        if (!unavailable.isEmpty()) { throw new ProductOrderOutOfStockException(orderId, unavailable); }
+        for (ProductOrderItem item : bySku.values()) {
+            if (skus.decreaseStock(item.getSkuId(), item.getProductId(), item.getQuantity()) != 1) {
+                throw failure(SKU_NOT_PURCHASABLE, "An ordered SKU could not be updated");
+            }
+        }
     }
 
     private Map<Long, Product> lockLifecycleAndProducts(ProductOrder order, List<ProductOrderItem> items) {
@@ -201,14 +206,14 @@ public class ProductPaymentTransactionService {
         return lockedProducts;
     }
 
-    private void validateItems(ProductOrder order, List<ProductOrderItem> items) {
+    static SortedMap<Long, ProductOrderItem> validateItems(ProductOrder order, List<ProductOrderItem> items) {
         if (items == null || items.isEmpty()) { throw failure(INVALID_PRODUCT_ORDER, "Persisted product order has no items"); }
         BigDecimal total = BigDecimal.ZERO;
-        Set<Long> skuIds = new HashSet<>();
+        SortedMap<Long, ProductOrderItem> bySku = new TreeMap<>();
         for (ProductOrderItem item : items) {
             if (!order.getOrderId().equals(item.getOrderId()) || item.getProductId() == null || item.getSkuId() == null
                     || item.getQuantity() == null || item.getQuantity() <= 0 || item.getUnitPrice() == null || item.getUnitPrice().signum() <= 0
-                    || item.getActivityIdSnapshot() == null || !skuIds.add(item.getSkuId())) {
+                    || item.getActivityIdSnapshot() == null || bySku.putIfAbsent(item.getSkuId(), item) != null) {
                 throw failure(INVALID_PRODUCT_ORDER, "Persisted product order item is invalid");
             }
             total = total.add(item.getUnitPrice().multiply(BigDecimal.valueOf(item.getQuantity())));
@@ -216,6 +221,7 @@ public class ProductPaymentTransactionService {
         if (order.getTotalAmount() == null || total.compareTo(order.getTotalAmount()) != 0) {
             throw failure(INVALID_PRODUCT_ORDER, "Persisted order total differs from its price snapshots");
         }
+        return bySku;
     }
 
     private Map<Long, Integer> aggregate(List<ProductOrderItem> items, java.util.function.Function<ProductOrderItem, Long> key) {
@@ -241,7 +247,7 @@ public class ProductPaymentTransactionService {
         return ProductOrderCreationService.response(order, orders.findItems(order.getOrderId()));
     }
 
-    private ProductException failure(com.limitactivitysystem.product.exception.ProductErrorCode code, String message) {
+    private static ProductException failure(com.limitactivitysystem.product.exception.ProductErrorCode code, String message) {
         return new ProductException(code, message);
     }
 }

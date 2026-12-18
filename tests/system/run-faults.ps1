@@ -6,7 +6,7 @@ $output=Join-Path $lab.directory ($Scenario+'-'+(Get-Date -Format 'HHmmss'));[vo
 & (Join-Path $RepoRoot 'tests/load/fixtures/prepare.ps1') -RunDirectory $RunDirectory -OutputDirectory $output -Scenario FAULT
 $f=Get-Content (Join-Path $output 'fixture.private.json') -Raw|ConvertFrom-Json
 $t=$f.tokens[0];$timeline=[Collections.Generic.List[object]]::new()
-function Mark([string]$step,$details=$null){$timeline.Add(@{at=[DateTimeOffset]::Now.ToString('o');step=$step;details=$details});Save-Lab (Join-Path $output 'timeline.json') @($timeline);Write-Output "$Scenario $step"}
+function Mark([string]$step,$details=$null){$timeline.Add(@{at=[DateTimeOffset]::Now.ToString('o');step=$step;details=$details});Save-Lab (Join-Path $output 'timeline.json') $timeline.ToArray();Write-Output "$Scenario $step"}
 function CreateTicket([string]$key,[string]$token=$t){Lab-Post $lab '/ticket-orders' $token @{requestId=$key;sessionId=$f.sessionId;items=@(@{zoneId=$f.zoneId;allocationMode='AUTO_ASSIGN';quantity=1;acceptNonAdjacent=$true})}}
 function PayTicket($order,[string]$token=$t){Lab-Post $lab "/ticket-orders/$($order.orderId)/pay" $token}
 function Ready {Wait-Lab 'applications ready' {try{(Invoke-RestMethod ($lab.appA+'/actuator/health')).status -eq 'UP' -and (Invoke-RestMethod ($lab.appB+'/actuator/health')).status -eq 'UP'}catch{$false}} 180}

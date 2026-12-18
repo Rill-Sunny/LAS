@@ -92,6 +92,17 @@ public interface TicketOrderMapper {
     @Transactional(propagation = Propagation.MANDATORY)
     int markPaidIfPayable(@Param("orderId") Long orderId);
 
+    record PaidReceipt(java.time.LocalDateTime paidAt, java.time.LocalDateTime checkedAt) { }
+
+    /** Read the actual stored time and a fresh database clock after any wait in the UPDATE. */
+    @Select("""
+            SELECT paid_at AS paidAt, CURRENT_TIMESTAMP(3) AS checkedAt
+            FROM ticket_order WHERE order_id = #{orderId} AND status = 'PAID' AND paid_at IS NOT NULL
+            """)
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    @Transactional(propagation = Propagation.MANDATORY)
+    PaidReceipt findPaidReceipt(@Param("orderId") Long orderId);
+
     @Update("""
             UPDATE ticket_order SET status = 'CLOSED', closed_reason = 'INSUFFICIENT_INVENTORY'
             WHERE order_id = #{orderId} AND status = 'PENDING_PAYMENT'

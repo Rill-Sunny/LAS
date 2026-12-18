@@ -78,6 +78,7 @@ class ObservabilityTest {
         user.setId(1L);
         user.setUsername("feng");
         user.setPasswordHash(passwordEncoder.encode("private-password-123"));
+        given(appUserMapper.findForJwt(1L)).willReturn(user);
         given(appUserMapper.findById(1L)).willReturn(user);
         given(appUserMapper.findByUsername("feng")).willReturn(user);
 

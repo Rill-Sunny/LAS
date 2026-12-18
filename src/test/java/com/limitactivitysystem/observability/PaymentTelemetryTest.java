@@ -58,7 +58,10 @@ class PaymentTelemetryTest {
         given(redis.opsForValue()).willReturn(values);
         given(values.setIfAbsent(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
                 org.mockito.ArgumentMatchers.any(java.time.Duration.class))).willReturn(true);
-        payment = new TicketPaymentService(new PaymentRetryExecutor(transaction, new PaymentRetryBackoff(), telemetry),
+        var guard = org.mockito.Mockito.mock(com.limitactivitysystem.ticketorder.service.PaymentScopeGuard.class,
+                call -> new java.util.concurrent.Semaphore(1));
+        payment = new TicketPaymentService(new PaymentRetryExecutor(transaction, new PaymentRetryBackoff(), telemetry,
+                new com.limitactivitysystem.ticketorder.service.PaymentAdmission(4, 110, 8000, 100, registry), guard),
                 closure, user, telemetry, new RedisRequestDeduplicator(redis, new CacheMetrics(registry)));
         logger = (Logger) LoggerFactory.getLogger(PaymentTelemetry.class);
         logs = new ListAppender<>(); logs.start(); logger.addAppender(logs);

@@ -79,6 +79,7 @@ class PublisherActivityPublishTest {
     @MockitoBean private ActivitySessionMapper sessionMapper;
     @MockitoBean private SessionZoneMapper zoneMapper;
     @MockitoBean private SessionSeatMapper seatMapper;
+    @MockitoBean private com.limitactivitysystem.reservation.mapper.FreeSessionQuotaMapper quotas;
     @MockitoBean private DataSource dataSource;
 
     private Connection connection;
@@ -98,9 +99,11 @@ class PublisherActivityPublishTest {
         publisher = new AppUser();
         publisher.setId(2L);
         publisher.setRole("PUBLISHER");
+        given(userMapper.findForJwt(2L)).willReturn(publisher);
         given(userMapper.findById(2L)).willReturn(publisher);
         AppUser buyer = new AppUser();
         buyer.setId(1L);
+        given(userMapper.findForJwt(1L)).willReturn(buyer);
         given(userMapper.findById(1L)).willReturn(buyer);
 
         activity = new Activity();
@@ -128,6 +131,10 @@ class PublisherActivityPublishTest {
             assertPublishingTransaction();
             return seatCounts.getOrDefault(invocation.getArgument(0), 0L);
         });
+        given(quotas.createForPublication(anyLong(), org.mockito.ArgumentMatchers.anyInt())).willAnswer(invocation -> {
+            assertPublishingTransaction();
+            return 1;
+        });
         given(activityMapper.updateStatus(10L, "PUBLISHED")).willAnswer(invocation -> {
             assertPublishingTransaction();
             return 1;
@@ -146,11 +153,12 @@ class PublisherActivityPublishTest {
     @Test
     void publishesFreeActivityOnlyAfterReadingAndValidatingItsSessions() throws Exception {
         performPublish(204);
-        InOrder order = inOrder(connection, activityMapper, sessionMapper);
+        InOrder order = inOrder(connection, activityMapper, sessionMapper, quotas);
         order.verify(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         order.verify(connection).setAutoCommit(false);
         order.verify(activityMapper).findByIdForUpdate(10L);
         order.verify(sessionMapper).findByActivityId(10L);
+        order.verify(quotas).createForPublication(100L, sessions.getFirst().getCapacity());
         order.verify(activityMapper).updateStatus(10L, "PUBLISHED");
         order.verify(connection).commit();
         order.verify(connection).setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
@@ -534,7 +542,8 @@ class PublisherActivityPublishTest {
         disabled.setId(2L);
         disabled.setRole("PUBLISHER");
         disabled.setStatus("DISABLED");
-        given(userMapper.findById(2L)).willReturn(publisher, disabled);
+        given(userMapper.findForJwt(2L)).willReturn(publisher);
+        given(userMapper.findById(2L)).willReturn(disabled);
         performPublish(401);
         verifyNoInteractions(activityMapper, sessionMapper);
         verify(connection).rollback();
@@ -544,7 +553,8 @@ class PublisherActivityPublishTest {
     void revokedPublisherRoleIsRejectedInsideService() throws Exception {
         AppUser revoked = new AppUser();
         revoked.setId(2L);
-        given(userMapper.findById(2L)).willReturn(publisher, revoked);
+        given(userMapper.findForJwt(2L)).willReturn(publisher);
+        given(userMapper.findById(2L)).willReturn(revoked);
         performPublish(403);
         verifyNoInteractions(activityMapper, sessionMapper);
         verify(connection).rollback();

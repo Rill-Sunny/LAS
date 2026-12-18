@@ -438,7 +438,8 @@ class TicketRefundApplicationMySqlIntegrationTest extends PaymentResourceTestSup
 
     @Test void schemaGuardsStatesAmountsAndHasNoPhysicalForeignKeys() throws Exception {
         var accepted = accept(body("schema", orderId, List.of(sold.get(0).getTicketId())), buyer);
-        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'", Integer.class)).isEqualTo(42);
+        var tables = jdbc.queryForList("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'", String.class);
+        assertThat(tables).hasSize(43).contains("activity_product_cache_cleanup", "ticket_refund_request", "ticket_refund_item");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.table_constraints WHERE table_schema = DATABASE() AND constraint_type = 'FOREIGN KEY'", Integer.class)).isZero();
         assertThatThrownBy(() -> jdbc.update("UPDATE ticket_refund_request SET status = 'PAID' WHERE refund_id = ?", accepted.refundId()))
                 .isInstanceOf(DataAccessException.class).hasMessageContaining("chk_refund_request_status");

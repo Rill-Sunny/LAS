@@ -10,6 +10,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.limitactivitysystem.ticketorder.exception.PaymentAdmissionException;
+import java.util.concurrent.TimeUnit;
 import java.sql.SQLException;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -21,12 +23,16 @@ public class PaymentRetryExecutor {
     private final TicketPaymentTransactionService payment;
     private final PaymentRetryBackoff backoff;
     private final PaymentTelemetry telemetry;
+    private final PaymentAdmission admission;
+    private final PaymentScopeGuard scopeGuard;
 
     public PaymentRetryExecutor(TicketPaymentTransactionService payment, PaymentRetryBackoff backoff,
-                                PaymentTelemetry telemetry) {
+                                PaymentTelemetry telemetry, PaymentAdmission admission, PaymentScopeGuard scopeGuard) {
         this.payment = payment;
         this.backoff = backoff;
         this.telemetry = telemetry;
+        this.admission = admission;
+        this.scopeGuard = scopeGuard;
     }
 
     /** Every call crosses the payment proxy: REQUIRES_NEW must finish rollback before backoff. */
@@ -35,24 +41,40 @@ public class PaymentRetryExecutor {
         long started = System.nanoTime();
         int attempts = 0;
         Reason lastConflict = null;
+        RuntimeException previous = null;
         boolean successful = false;
         try {
+            admission.checkRate(userId);
+            var scope = scopeGuard.route(userId, orderId);
             while (true) {
-                attempts++;
-                try {
-                    var result = payment.pay(orderId);
-                    successful = true;
-                    return result;
-                } catch (RuntimeException failure) {
-                    Reason reason = retryReason(failure);
-                    if (reason == null) { throw failure; }
-                    lastConflict = reason;
-                    if (attempts == MAX_ATTEMPTS) {
-                        throw new PaymentConcurrencyException(reason, attempts, failure);
+                try (var lease = admission.acquire(started, scope)) {
+                    if (lease == null) {
+                        if (lastConflict != null) throw new PaymentConcurrencyException(lastConflict, attempts, previous);
+                        throw new PaymentAdmissionException(PaymentAdmissionException.Code.CAPACITY_REJECTED);
+                    }
+                    if (lastConflict != null) telemetry.recordRetry(lastConflict);
+                    attempts++;
+                    try (var timing = telemetry.startAttempt(orderId, attempts)) {
+                        try {
+                            var result = payment.pay(orderId);
+                            successful = true;
+                            return result;
+                        } catch (RuntimeException | Error failure) {
+                            if (timing != null) timing.failed(failure);
+                            if (!(failure instanceof RuntimeException error)
+                                    || (timing != null && !timing.rolledBack())) throw failure;
+                            Reason reason = retryReason(error);
+                            if (reason == null) throw error;
+                            lastConflict = reason;
+                            previous = error;
+                        }
                     }
                 }
+                if (attempts == MAX_ATTEMPTS ||
+                        admission.remaining(started) <= TimeUnit.MILLISECONDS.toNanos(PaymentRetryBackoff.maxDelayMs(attempts))) {
+                    throw new PaymentConcurrencyException(lastConflict, attempts, previous);
+                }
                 backoff.pause(attempts);
-                telemetry.recordRetry(lastConflict);
             }
         } finally {
             if (lastConflict != null) {

@@ -58,12 +58,14 @@ class PublisherActivityCreationTest {
         AppUser buyer = new AppUser();
         buyer.setId(1L);
         buyer.setUsername("buyer");
+        given(appUserMapper.findForJwt(1L)).willReturn(buyer);
         given(appUserMapper.findById(1L)).willReturn(buyer);
 
         publisher = new AppUser();
         publisher.setId(2L);
         publisher.setUsername("publisher");
         publisher.setRole("PUBLISHER");
+        given(appUserMapper.findForJwt(2L)).willReturn(publisher);
         given(appUserMapper.findById(2L)).willReturn(publisher);
         given(activityMapper.insert(any(Activity.class))).willAnswer(invocation -> {
             Activity activity = invocation.getArgument(0);
@@ -186,7 +188,8 @@ class PublisherActivityCreationTest {
         disabled.setId(2L);
         disabled.setRole("PUBLISHER");
         disabled.setStatus("DISABLED");
-        given(appUserMapper.findById(2L)).willReturn(publisher, disabled);
+        given(appUserMapper.findForJwt(2L)).willReturn(publisher);
+        given(appUserMapper.findById(2L)).willReturn(disabled);
         mvc.perform(post("/publisher/activities")
                         .header(HttpHeaders.AUTHORIZATION, authorization(2L, "PUBLISHER"))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -199,7 +202,8 @@ class PublisherActivityCreationTest {
     void serviceRejectsRoleRevokedAfterFilterAuthentication() throws Exception {
         AppUser formerPublisher = new AppUser();
         formerPublisher.setId(2L);
-        given(appUserMapper.findById(2L)).willReturn(publisher, formerPublisher);
+        given(appUserMapper.findForJwt(2L)).willReturn(publisher);
+        given(appUserMapper.findById(2L)).willReturn(formerPublisher);
         mvc.perform(post("/publisher/activities")
                         .header(HttpHeaders.AUTHORIZATION, authorization(2L, "PUBLISHER"))
                         .contentType(MediaType.APPLICATION_JSON)

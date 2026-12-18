@@ -20,7 +20,7 @@ public class TicketOrderExpirationJob {
     }
 
     // No enclosing transaction: scanning holds no row locks and each close commits independently.
-    @Scheduled(fixedDelayString = "${ticket-order.expiration.scan-delay-ms:5000}",
+    @Scheduled(scheduler = "expiryScheduler", fixedDelayString = "${ticket-order.expiration.scan-delay-ms:5000}",
             initialDelayString = "${ticket-order.expiration.initial-delay-ms:5000}")
     public void closeExpiredOrders() {
         for (Long orderId : orders.findExpiredPendingOrderIds(batchSize)) {

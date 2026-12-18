@@ -17,7 +17,7 @@ public class ProductOrderExpirationJob {
         this.orders = orders; this.closing = closing; this.batchSize = batchSize;
     }
 
-    @Scheduled(fixedDelayString = "${product-order.expiration.scan-delay-ms:5000}",
+    @Scheduled(scheduler = "expiryScheduler", fixedDelayString = "${product-order.expiration.scan-delay-ms:5000}",
             initialDelayString = "${product-order.expiration.initial-delay-ms:5000}")
     public void closeExpiredOrders() {
         for (Long orderId : orders.findExpiredPendingOrderIds(batchSize)) {

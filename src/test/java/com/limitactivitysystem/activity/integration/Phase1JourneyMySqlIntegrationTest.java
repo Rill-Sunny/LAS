@@ -113,7 +113,7 @@ class Phase1JourneyMySqlIntegrationTest {
     @Test void completePaidAndFreeJourneysLeaveCorrectDatabaseFactsAndCompatibleLocks() throws Exception {
         var payTrace = new Probe(); observation.active.set(payTrace);
         long order = selectedOrder("journey-four"); pay(order); observation.active.remove(); audit("four-paid");
-        assertOrderLocks(payTrace, "UserSessionPurchaseMapper.tryIncrease", "SessionZoneMapper.findByIdForUpdate", "SessionSeatMapper.occupySeat", "TicketMapper.insert");
+        assertOrderLocks(payTrace, "UserSessionPurchaseMapper.tryIncrease", "SessionZoneMapper.findByIdForUpdate", "SessionSeatMapper.occupySeat", "TicketMapper.insertBatch");
         ascendingResources(payTrace,"SessionZoneMapper.findByIdForUpdate","SessionSeatMapper.occupySeat");
         var originalTickets = jdbc.queryForList("SELECT t.ticket_id, t.paid_price FROM ticket t JOIN ticket_order_item i ON i.order_item_id=t.order_item_id WHERE i.order_id=? ORDER BY t.ticket_id", order);
         assertThat(originalTickets.stream().map(row -> row.get("paid_price"))).containsExactly(new BigDecimal("200.00"), new BigDecimal("400.00"), new BigDecimal("800.00"), new BigDecimal("1200.00"));
@@ -141,7 +141,7 @@ class Phase1JourneyMySqlIntegrationTest {
         assertThat(closing.closeExpiredOrder(expired)).isTrue(); assertThat(closing.closeExpiredOrder(expired)).isFalse(); audit("expired-closed");
         var reservationTrace = new Probe(); observation.active.set(reservationTrace);
         long reservation = reserve("user_a", freeOne, 201); observation.active.remove();
-        ordered(reservationTrace, "FreeSessionQuotaMapper.findBySessionIdForUpdate", "FreeReservationMapper.insertIfReservable");
+        ordered(reservationTrace, "FreeSessionQuotaMapper.takeOne", "FreeReservationMapper.insertIfReservable");
         reserve("user_a", freeTwo, 201); reserve("user_a", freeOne, 409); audit("cross-session-booking");
         call(post("/reservations/{id}/cancel", reservation), "user_a", null, 200); audit("reservation-cancelled");
         reserve("user_b", freeOne, 201); reserve("user_a", freeOne, 201); audit("rebook-without-priority");
@@ -273,7 +273,7 @@ class Phase1JourneyMySqlIntegrationTest {
         } finally {workers.shutdownNow();assertThat(workers.awaitTermination(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();}
     }
 
-    @ParameterizedTest @ValueSource(strings = {"UserSessionPurchaseMapper.tryIncrease", "SessionZoneMapper.decreaseStock", "SessionSeatMapper.occupySeat", "TicketMapper.insert",
+    @ParameterizedTest @ValueSource(strings = {"UserSessionPurchaseMapper.tryIncrease", "SessionZoneMapper.decreaseStock", "SessionSeatMapper.occupySeat", "TicketMapper.insertBatch",
             "UserSessionPurchaseMapper.tryDecrease", "SessionZoneMapper.restoreStock", "SessionSeatMapper.releaseSold", "FreeSessionQuotaMapper.takeOne", "GiftInventoryMapper.occupySeat"})
     void failuresAfterRealSqlRollBackAllResourcesBeforeReconciliation(String point) throws Exception {
         var probe = new Probe(); probe.failAfter = point;
@@ -409,7 +409,10 @@ class Phase1JourneyMySqlIntegrationTest {
             }
             var result=invocation.proceed();
             if(probe != null && !probe.injected && probe.failAfter != null && statement.getId().endsWith(probe.failAfter)){
-                assertThat(result).isEqualTo(1); probe.injected=true; throw new UncategorizedSQLException("Phase 1 fault injection", statement.getId(), new SQLException("Injected after successful SQL"));
+                int expectedRows = probe.failAfter.equals("TicketMapper.insertBatch") ? 4 : 1;
+                assertThat(result).isEqualTo(expectedRows);
+                probe.injected=true;
+                throw new UncategorizedSQLException("Phase 1 fault injection", statement.getId(), new SQLException("Injected after successful SQL"));
             }
             return result;
         }

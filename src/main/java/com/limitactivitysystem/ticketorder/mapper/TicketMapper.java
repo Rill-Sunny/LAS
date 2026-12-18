@@ -22,6 +22,17 @@ public interface TicketMapper {
     @Transactional(propagation = Propagation.MANDATORY)
     int insert(Ticket ticket);
 
+    @Insert("""
+            <script>
+            INSERT INTO ticket (order_item_id, seat_id, paid_price, status) VALUES
+            <foreach collection="tickets" item="ticket" separator=",">
+                (#{ticket.orderItemId}, #{ticket.seatId}, #{ticket.paidPrice}, 'VALID')
+            </foreach>
+            </script>
+            """)
+    @Transactional(propagation = Propagation.MANDATORY)
+    int insertBatch(@Param("tickets") List<Ticket> tickets);
+
     @Select("""
             SELECT t.ticket_id, t.order_item_id, t.seat_id, t.paid_price, t.status, t.issued_at
             FROM ticket t JOIN ticket_order_item i ON i.order_item_id = t.order_item_id

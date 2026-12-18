@@ -58,6 +58,7 @@ class AuthLoginTest {
         user.setUsername("feng");
         user.setPasswordHash(passwordEncoder.encode("12345678"));
         given(appUserMapper.findByUsername("feng")).willReturn(user);
+        given(appUserMapper.findForJwt(1L)).willReturn(user);
         given(appUserMapper.findById(1L)).willReturn(user);
     }
 

@@ -51,6 +51,11 @@ class FreeReservationSchemaMySqlIntegrationTest extends PaymentResourceTestSuppo
         session = insertSession(activity);
         otherSession = insertSession(activity);
         publish(activity, publisher).andExpect(status().isNoContent());
+        // These schema tests exercise the historical empty-table and first-initializer contracts.
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM free_session_quota WHERE capacity=10 AND remaining=10",
+                Integer.class)).isEqualTo(2);
+        assertThat(jdbc.update("DELETE FROM free_session_quota WHERE session_id IN (?, ?)",
+                session.getActivitySessionId(), otherSession.getActivitySessionId())).isEqualTo(2);
     }
 
     @AfterEach void removeOnlyTheOwnedReservationFixtures() {

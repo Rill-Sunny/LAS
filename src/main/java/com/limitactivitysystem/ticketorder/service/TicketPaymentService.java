@@ -4,6 +4,7 @@ import com.limitactivitysystem.cache.RedisRequestDeduplicator;
 import com.limitactivitysystem.ticketorder.dto.TicketPaymentResponse;
 import com.limitactivitysystem.ticketorder.exception.TicketOrderErrorCode;
 import com.limitactivitysystem.ticketorder.exception.TicketOrderException;
+import com.limitactivitysystem.observability.PaymentRequestTiming;
 import com.limitactivitysystem.observability.PaymentTelemetry;
 import com.limitactivitysystem.security.CurrentUserProvider;
 import jakarta.validation.constraints.NotNull;
@@ -51,6 +52,8 @@ public class TicketPaymentService {
         } catch (RuntimeException | Error failure) {
             telemetry.record(userId, orderId, failure, System.nanoTime() - started);
             throw failure;
+        } finally {
+            PaymentRequestTiming.returned();
         }
         telemetry.record(userId, orderId, null, System.nanoTime() - started);
         return result;

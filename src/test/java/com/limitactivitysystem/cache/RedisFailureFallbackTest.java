@@ -15,6 +15,30 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class RedisFailureFallbackTest {
+    @Test void aStalledOriginCannotBlockOtherRequestsIndefinitely() throws Exception {
+        var cache = new CacheAsideService(mock(RedisCacheStore.class), mock(CacheInvalidationRecorder.class),
+                new com.fasterxml.jackson.databind.ObjectMapper(), new CacheMetrics(new SimpleMeterRegistry()), 1, 50);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = executor.submit(() -> cache.get("same", String.class, () -> {
+                entered.countDown();
+                try { release.await(5, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                return "done";
+            }, true));
+            try {
+                assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+                for (String key : List.of("same", "different")) {
+                    org.assertj.core.api.Assertions.assertThatThrownBy(() -> cache.get(key, String.class, () -> "unexpected", true))
+                            .isInstanceOf(CacheBackendBusyException.class);
+                }
+            } finally { release.countDown(); }
+            assertThat(first.get(1, TimeUnit.SECONDS)).isEqualTo("done");
+            assertThat(cache.loadBatch(() -> "available")).isEqualTo("available");
+        }
+    }
+
     @Test
     void cacheAsideWritesAndReadsItsVersionedEnvelope() {
         RedisCacheStore store = mock(RedisCacheStore.class);
@@ -65,7 +89,7 @@ class RedisFailureFallbackTest {
     }
 
     @Test
-    void cacheMissesBoundConcurrentOriginLoadsToThirtyTwo() throws Exception {
+    void cacheMissesBoundConcurrentOriginLoadsToSix() throws Exception {
         RedisCacheStore store = mock(RedisCacheStore.class);
         CacheInvalidationRecorder generations = mock(CacheInvalidationRecorder.class);
         when(store.read(anyString())).thenReturn(null);
@@ -81,7 +105,7 @@ class RedisFailureFallbackTest {
             if (stripeIds.add(Math.floorMod(identity.hashCode(), 256))) identities.add(identity);
         }
         CountDownLatch start = new CountDownLatch(1);
-        CountDownLatch thirtyTwoLoadsEntered = new CountDownLatch(32);
+        CountDownLatch sixLoadsEntered = new CountDownLatch(6);
         CountDownLatch allowLoadsToFinish = new CountDownLatch(1);
         AtomicInteger active = new AtomicInteger();
         AtomicInteger maximum = new AtomicInteger();
@@ -92,7 +116,7 @@ class RedisFailureFallbackTest {
                 return cache.get(identity, String.class, () -> {
                     int now = active.incrementAndGet();
                     maximum.accumulateAndGet(now, Math::max);
-                    thirtyTwoLoadsEntered.countDown();
+                    sixLoadsEntered.countDown();
                     try {
                         if (!allowLoadsToFinish.await(5, TimeUnit.SECONDS)) {
                             throw new IllegalStateException("Timed out waiting to release origin loads");
@@ -107,11 +131,11 @@ class RedisFailureFallbackTest {
                 });
             })).toList();
             start.countDown();
-            assertThat(thirtyTwoLoadsEntered.await(5, TimeUnit.SECONDS)).isTrue();
-            assertThat(active.get()).isEqualTo(32);
+            assertThat(sixLoadsEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(active.get()).isEqualTo(6);
             allowLoadsToFinish.countDown();
             for (Future<String> result : results) assertThat(result.get(5, TimeUnit.SECONDS)).isEqualTo("from-mysql");
-            assertThat(maximum.get()).isEqualTo(32);
+            assertThat(maximum.get()).isEqualTo(6);
         } finally {
             allowLoadsToFinish.countDown();
             executor.shutdownNow();

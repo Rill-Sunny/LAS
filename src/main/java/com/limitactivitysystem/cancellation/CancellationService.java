@@ -2,6 +2,7 @@ package com.limitactivitysystem.cancellation;
 
 import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.limitactivitysystem.activity.mapper.*;
+import com.limitactivitysystem.cache.ActivityProductCacheCleanup;
 import com.limitactivitysystem.cache.CacheInvalidationRecorder;
 import com.limitactivitysystem.identity.mapper.AppUserMapper;
 import com.limitactivitysystem.outbox.OutboxEventWriter;
@@ -24,8 +25,11 @@ public class CancellationService {
     private final ActivityMapper activities; private final ActivitySessionMapper sessions;
     private final CancellationMapper mapper; private final DatabaseTimeMapper time;
     private final OutboxEventWriter outbox; private final CacheInvalidationRecorder cache;
+    private final ActivityProductCacheCleanup productCleanup;
     public CancellationService(CurrentUserProvider current,AppUserMapper users,ActivityMapper activities,ActivitySessionMapper sessions,
-            CancellationMapper mapper,DatabaseTimeMapper time,OutboxEventWriter outbox,CacheInvalidationRecorder cache) {
+            CancellationMapper mapper,DatabaseTimeMapper time,OutboxEventWriter outbox,CacheInvalidationRecorder cache,
+            ActivityProductCacheCleanup productCleanup) {
+        this.productCleanup=productCleanup;
         this.current=current;this.users=users;this.activities=activities;this.sessions=sessions;
         this.mapper=mapper;this.time=time;this.outbox=outbox;this.cache=cache;
     }
@@ -55,14 +59,20 @@ public class CancellationService {
                 "publisherId",publisher,"reason",request.reason(),"requestId",request.requestId(),"cancelledAt",now));
         mapper.insertEvent(row); long id=((Number)row.get("eventId")).longValue();
         int scoped;
-        if(entireActivity) {scoped=mapper.scopeActivity(id,activityId,now); changed(mapper.cancelActivity(activityId));}
+        if(entireActivity) {
+            scoped=mapper.scopeActivity(id,activityId,now);
+            changed(mapper.cancelActivity(activityId));
+            productCleanup.enqueue(activityId);
+        }
         else scoped=mapper.scope(id,target);
         if(mapper.cancelSessions(id)!=scoped)throw new IllegalStateException("Incomplete cancellation lifecycle update");
         mapper.insertBatch(id);
         outbox.append(type+"_CANCELLED",id,Map.of("cancellationEventId",id));
         cache.record("las:activity:"+activityId);
         // Only lifecycle rows are enumerated here; no orders/tickets or resource effects in this transaction.
-        for(long sessionId:mapper.sessions(id)) cache.record("las:seat-layout:"+sessionId);
+        var layouts = mapper.sessions(id);
+        if (layouts.size() == 1) cache.record("las:seat-layout:" + layouts.getFirst());
+        else cache.recordLayouts(layouts);
         return mapper.event(id);
     }
     @Transactional(readOnly=true,isolation=Isolation.READ_COMMITTED)

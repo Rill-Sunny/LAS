@@ -3,6 +3,7 @@ package com.limitactivitysystem.product.service;
 import com.limitactivitysystem.identity.mapper.AppUserMapper;
 import com.limitactivitysystem.product.dto.QualificationResult;
 import com.limitactivitysystem.product.mapper.ProductMapper;
+import com.limitactivitysystem.product.model.Product;
 import com.limitactivitysystem.security.CurrentUserProvider;
 import jakarta.validation.constraints.*;
 import org.springframework.stereotype.Service;
@@ -30,6 +31,17 @@ public class ProductQualificationService {
         if(user==null || !"ACTIVE".equals(user.getStatus())){return new QualificationResult(userId,id,false,"USER_INACTIVE");}
         var resolved=scope.resolve(id,false);var product=resolved.product();
         if(!scope.visible(resolved)){return new QualificationResult(userId,id,false,"PRODUCT_NOT_ON_SALE");}
+        return checkLocked(userId,product);
+    }
+
+    /** Internal RC callers have already locked the active user and validated the product scope. */
+    @Transactional(propagation=Propagation.MANDATORY)
+    QualificationResult checkLocked(Long userId, Product product) {
+        if (!Integer.valueOf(Connection.TRANSACTION_READ_COMMITTED)
+                .equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())) {
+            throw new IllegalTransactionStateException("Product qualification requires READ_COMMITTED");
+        }
+        Long id=product.productId();
         String reason=switch(product.qualificationType()){
             case "PUBLIC" -> "ALLOWED";
             case "PRODUCT_WHITELIST" -> products.isMember(id,userId)>0 ? "ALLOWED" : "PRODUCT_WHITELIST_REQUIRED";

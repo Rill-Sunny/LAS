@@ -5,6 +5,9 @@ import com.limitactivitysystem.activity.mapper.ActivitySessionMapper;
 import com.limitactivitysystem.activity.model.Activity;
 import com.limitactivitysystem.activity.model.ActivitySession;
 import com.limitactivitysystem.identity.mapper.AppUserMapper;
+import com.limitactivitysystem.identity.model.AppUser;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import com.limitactivitysystem.reservation.dto.ReservationResponse;
 import com.limitactivitysystem.reservation.exception.ReservationErrorCode;
 import com.limitactivitysystem.reservation.exception.ReservationException;
@@ -30,6 +33,7 @@ import static com.limitactivitysystem.reservation.exception.ReservationErrorCode
 @Service
 @Validated
 public class FreeReservationService {
+    private static final Logger LOG = LoggerFactory.getLogger(FreeReservationService.class);
     private final CurrentUserProvider currentUser;
     private final AppUserMapper users;
     private final ActivityMapper activities;
@@ -47,24 +51,38 @@ public class FreeReservationService {
 
     @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED)
     public ReservationResponse create(@NotNull @Positive Long sessionId) {
-        Long userId = lockActiveUser();
-        Scope preliminary = readScope(sessionId, false);
-        validateCreation(preliminary, reservations.currentTime());
-        if (!userId.equals(qualification.check(preliminary.activity().getActivityId(), sessionId))) {
+        AppUser user = lockActiveUser();
+        Long userId = user.getId();
+        Scope scope = lockScope(sessionId);
+        validateCreation(scope, reservations.currentTime());
+        if (!userId.equals(qualification.checkLocked(user, scope.activity(), scope.session()))) {
             throw failure(RESERVATION_ACCESS_DENIED, "Qualification identity does not match current user");
         }
-        Scope scope = readScope(sessionId, true);
         validateCreation(scope, reservations.currentTime());
 
-        quotas.initializeForPublishedFreeSession(sessionId);
-        validateQuota(quotas.findBySessionIdForUpdate(sessionId), scope.session());
-        // Initialization/row-lock waits can cross the reservation deadline or session start.
-        validateCreation(scope, reservations.currentTime());
-        if (reservations.findActive(userId, sessionId) != null) {
-            throw failure(RESERVATION_ALREADY_ACTIVE, "An active reservation already exists for this session");
+        var timing = ReservationQuotaTiming.start();
+        // A successful guarded UPDATE takes the exclusive quota lock. Only a miss needs diagnosis.
+        int capacity = scope.session().getCapacity();
+        int taken = quotas.takeOne(sessionId, capacity);
+        if (taken == 0) {
+            var quota = quotas.findBySessionIdForUpdate(sessionId);
+            timing.locked();
+            validateQuota(quota, scope.session());
+            validateCreation(scope, reservations.currentTime());
+            if (reservations.findActive(userId, sessionId) != null) {
+                throw failure(RESERVATION_ALREADY_ACTIVE, "An active reservation already exists for this session");
+            }
+            // A cancellation may have released a slot since the failed UPDATE at READ COMMITTED.
+            if (quota.getRemaining() == 0) {
+                throw failure(RESERVATION_QUOTA_EXHAUSTED, "No reservation quota remains");
+            }
+            taken = quotas.takeOne(sessionId, capacity);
+        } else {
+            timing.locked();
         }
-        if (quotas.takeOne(sessionId) != 1) { throw failure(RESERVATION_QUOTA_EXHAUSTED, "No reservation quota remains"); }
+        if (taken != 1) { throw new IllegalStateException("Expected a single quota deduction"); }
 
+        // The INSERT uses a fresh statement timestamp after lock waits and enforces the unique active key.
         var reservation = new FreeReservation(); reservation.setUserId(userId); reservation.setSessionId(sessionId);
         try {
             if (reservations.insertIfReservable(reservation) != 1) {
@@ -76,16 +94,19 @@ public class FreeReservationService {
             // Propagate out of the transaction proxy; the quota deduction must roll back too.
             throw failure(RESERVATION_ALREADY_ACTIVE, "An active reservation already exists for this session");
         }
-        validateCreation(scope, reservations.currentTime());
-        return response(reservations.findById(reservation.getReservationId()));
+        var confirmed = reservations.confirmCreation(reservation);
+        if (confirmed == null) { throw new IllegalStateException("Missing new reservation"); }
+        validateCreation(scope, confirmed.checkedAt());
+        return new ReservationResponse(reservation.getReservationId(), userId, sessionId,
+                "ACTIVE", confirmed.createdAt(), null);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED)
     public ReservationResponse cancel(@NotNull @Positive Long reservationId) {
-        Long userId = lockActiveUser();
+        Long userId = lockActiveUser().getId();
         var preliminary = requireReservation(reservations.findById(reservationId));
         requireOwner(preliminary, userId);
-        Scope scope = readScope(preliminary.getSessionId(), true);
+        Scope scope = lockScope(preliminary.getSessionId());
         requireFree(scope);
 
         // Ordinary lookup above determines the scope; all writers lock quota before Reservation.
@@ -108,19 +129,19 @@ public class FreeReservationService {
         return response(reservations.findById(reservationId));
     }
 
-    private Long lockActiveUser() {
+    private AppUser lockActiveUser() {
         Long userId = currentUser.getAuthenticatedUserId();
         var user = users.findByIdForShare(userId);
         if (user == null || !"ACTIVE".equals(user.getStatus())) { throw failure(USER_DISABLED, "Current account is not active"); }
-        return userId;
+        return user;
     }
 
-    private Scope readScope(Long sessionId, boolean locked) {
+    private Scope lockScope(Long sessionId) {
         var session = sessions.findById(sessionId);
         if (session == null) { throw failure(SESSION_NOT_FOUND, "Session not found"); }
-        var activity = locked ? activities.findByIdForShare(session.getActivityId()) : activities.findById(session.getActivityId());
+        var activity = activities.findByIdForShare(session.getActivityId());
         if (activity == null) { throw failure(ACTIVITY_NOT_FOUND, "Activity not found"); }
-        if (locked) { session = sessions.findByIdForShare(sessionId); }
+        session = sessions.findByIdForShare(sessionId);
         if (session == null || !activity.getActivityId().equals(session.getActivityId())) {
             throw failure(SESSION_NOT_AVAILABLE, "Session scope is unavailable");
         }
@@ -152,7 +173,10 @@ public class FreeReservationService {
     }
     private void validateQuota(FreeSessionQuota quota, ActivitySession session) {
         if (quota == null || !quota.getCapacity().equals(session.getCapacity())) {
-            throw new IllegalStateException("Reservation quota is missing or differs from session capacity");
+            LOG.atError().addKeyValue("quotaSessionId", session.getActivitySessionId())
+                    .addKeyValue("quotaProblem", quota == null ? "MISSING" : "CAPACITY_MISMATCH")
+                    .log("Free reservation quota requires reconciliation");
+            throw failure(RESERVATION_QUOTA_INCONSISTENT, "Reservation quota requires reconciliation");
         }
     }
     private FreeReservation requireReservation(FreeReservation reservation) {

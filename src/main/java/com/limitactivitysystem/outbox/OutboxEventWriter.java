@@ -30,7 +30,9 @@ public class OutboxEventWriter {
         payload.putAll(eventPayload);
         String traceparent = currentTraceparent();
         try {
-            events.insert(eventId, eventType, aggregateId, objectMapper.writeValueAsString(payload), traceparent);
+            if (events.insert(eventId, eventType, aggregateId, objectMapper.writeValueAsString(payload), traceparent) != 1) {
+                throw new IllegalStateException("Expected exactly one outbox event");
+            }
         } catch (JsonProcessingException exception) {
             throw new IllegalStateException("Could not serialize outbox event " + eventId, exception);
         }

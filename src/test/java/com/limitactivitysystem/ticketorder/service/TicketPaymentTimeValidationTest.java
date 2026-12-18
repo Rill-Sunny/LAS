@@ -6,6 +6,7 @@ import com.limitactivitysystem.activity.model.Activity;
 import com.limitactivitysystem.activity.model.ActivitySession;
 import com.limitactivitysystem.identity.mapper.AppUserMapper;
 import com.limitactivitysystem.identity.model.AppUser;
+import com.limitactivitysystem.outbox.OutboxEventWriter;
 import com.limitactivitysystem.qualification.service.QualificationGuardService;
 import com.limitactivitysystem.security.CurrentUserProvider;
 import com.limitactivitysystem.ticketorder.dto.TicketPaymentResponse;
@@ -52,8 +53,10 @@ class TicketPaymentTimeValidationTest {
     @Mock private SeatAllocator seats;
     @Mock private TicketIssuanceService issuance;
     @Mock private QualificationGuardService qualificationGuards;
+    @Mock private OutboxEventWriter outbox;
     @InjectMocks private TicketPaymentTransactionService payment;
     private TicketOrder order;
+    private final AppUser user = new AppUser();
     private Activity activity;
     private ActivitySession session;
     private final AtomicReference<LocalDateTime> clock = new AtomicReference<>(DEADLINE.minusSeconds(1));
@@ -61,7 +64,7 @@ class TicketPaymentTimeValidationTest {
     @BeforeEach void authenticatedBuyerAndPendingOrder() {
         order = new TicketOrder(); order.setOrderId(1L); order.setBuyerId(2L); order.setSessionId(3L);
         order.setStatus("PENDING_PAYMENT"); order.setExpiresAt(DEADLINE);
-        AppUser user = new AppUser(); user.setId(2L); user.setStatus("ACTIVE");
+        user.setId(2L); user.setStatus("ACTIVE");
         given(orders.findByIdForUpdate(1L)).willReturn(order);
         given(currentUser.getAuthenticatedUserId()).willReturn(2L);
         given(users.findByIdForShare(2L)).willReturn(user);
@@ -102,7 +105,7 @@ class TicketPaymentTimeValidationTest {
 
     @Test void anOrderExpiringWhileWaitingForEligibilityCannotAcquireQuotaOrSeats() {
         ordinaryScope(); protectedScope(); persistedItems();
-        given(qualification.checkAgain(4L, 3L)).willAnswer(invocation -> { clock.set(DEADLINE); return 2L; });
+        given(qualification.checkLocked(user, activity, session)).willAnswer(invocation -> { clock.set(DEADLINE); return 2L; });
         denied("ORDER_EXPIRED");
         verifyNoInteractions(resources, seats);
     }
@@ -110,7 +113,7 @@ class TicketPaymentTimeValidationTest {
     @Test void crossingSessionStartDuringAllocationIsRejectedAtTheFinalTimeCheck() {
         order.setExpiresAt(DEADLINE.plusMinutes(5)); session.setStartTime(DEADLINE);
         ordinaryScope(); protectedScope(); persistedItems();
-        given(seats.allocate(eq(3L), anyList())).willAnswer(invocation -> {
+        given(seats.allocateLocked(eq(session), anyList())).willAnswer(invocation -> {
             clock.set(DEADLINE); return List.of(new SeatAllocator.Allocation(5L, 6L, 7L));
         });
         denied("SESSION_NOT_AVAILABLE");
@@ -128,21 +131,21 @@ class TicketPaymentTimeValidationTest {
     }
 
     private void ordinaryScope() {
-        given(sessions.findById(3L)).willReturn(session); given(activities.findById(4L)).willReturn(activity);
+        given(sessions.findById(3L)).willReturn(session);
+        given(activities.findByIdForShare(4L)).willReturn(activity); given(sessions.findByIdForShare(3L)).willReturn(session);
     }
     private void protectedScope() {
-        given(qualification.checkAgain(4L, 3L)).willReturn(2L);
-        given(activities.findByIdForShare(4L)).willReturn(activity); given(sessions.findByIdForShare(3L)).willReturn(session);
+        given(qualification.checkLocked(user, activity, session)).willReturn(2L);
     }
     private void persistedItems() {
         TicketOrderItem item = new TicketOrderItem(); item.setOrderItemId(5L); item.setOrderId(1L); item.setQuantity(1);
         given(items.findByOrderId(1L)).willReturn(List.of(item));
     }
     private void resourceStage() {
-        persistedItems(); given(seats.allocate(eq(3L), anyList())).willReturn(List.of(new SeatAllocator.Allocation(5L, 6L, 7L)));
+        persistedItems(); given(seats.allocateLocked(eq(session), anyList())).willReturn(List.of(new SeatAllocator.Allocation(5L, 6L, 7L)));
         given(orders.markPaidIfPayable(1L)).willReturn(1);
-        given(orders.findById(1L)).willReturn(order);
-        given(issuance.response(order)).willReturn(new TicketPaymentResponse(1L, 3L, null, "PAID", clock.get(), List.of()));
+        given(orders.findPaidReceipt(1L)).willAnswer(invocation -> new TicketOrderMapper.PaidReceipt(clock.get(), clock.get()));
+        given(issuance.response(eq(order), anyList())).willReturn(new TicketPaymentResponse(1L, 3L, null, "PAID", clock.get(), List.of()));
     }
     private void denied(String expected) {
         assertThatThrownBy(() -> payment.pay(1L)).isInstanceOfSatisfying(TicketOrderException.class,

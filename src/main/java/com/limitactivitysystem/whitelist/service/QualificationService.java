@@ -2,6 +2,7 @@ package com.limitactivitysystem.whitelist.service;
 
 import com.limitactivitysystem.activity.mapper.ActivityMapper;
 import com.limitactivitysystem.activity.mapper.ActivitySessionMapper;
+import com.limitactivitysystem.activity.model.Activity;
 import com.limitactivitysystem.activity.model.ActivitySession;
 import com.limitactivitysystem.identity.mapper.AppUserMapper;
 import com.limitactivitysystem.identity.model.AppUser;
@@ -55,6 +56,19 @@ public class QualificationService {
         return checkCurrentUser(activityId, sessionId);
     }
 
+    /** Payment already holds all three shared locks. Always read the current whitelist under those locks. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Long checkLocked(AppUser user, Activity activity, ActivitySession session) {
+        Long id = currentUserProvider.getAuthenticatedUserId();
+        if (!positive(id) || user == null || !id.equals(user.getId()) || !"ACTIVE".equals(user.getStatus())
+                || activity == null || !positive(activity.getActivityId()) || session == null
+                || !activity.getActivityId().equals(session.getActivityId()) || !positive(session.getActivitySessionId())
+                || !listed(id, activity.getActivityId(), session.getActivitySessionId())) {
+            throw new QualificationDeniedException();
+        }
+        return id;
+    }
+
     private Long checkCurrentUser(Long activityId, Long sessionId) {
         Long userId = currentUserProvider.getCurrentUserId();
         if (!isEligible(userId, activityId, sessionId)) {
@@ -93,6 +107,10 @@ public class QualificationService {
             return false;
         }
 
+        return listed(userId, activityId, sessionId);
+    }
+
+    private boolean listed(Long userId, Long activityId, Long sessionId) {
         WhitelistConfig sessionConfig = configMapper.findByScopeForShare(SESSION, sessionId);
         if (sessionConfig != null) {
             // A configured session completely overrides the activity, including an empty list.

@@ -19,6 +19,14 @@ public interface QualificationGuardMapper {
             """)
     int ensureExists(@Param("userId") Long userId, @Param("activityId") Long activityId);
 
+    // The first mutation creates version 1. A duplicate acquires the same exclusive row lock.
+    @Insert("""
+            INSERT INTO user_activity_qualification_guard(user_id, activity_id, qualification_version)
+            VALUES(#{userId}, #{activityId}, 1)
+            ON DUPLICATE KEY UPDATE qualification_version = qualification_version + 1
+            """)
+    int lockAndAdvanceForPayment(@Param("userId") Long userId, @Param("activityId") Long activityId);
+
     @Select("""
             SELECT qualification_version
             FROM user_activity_qualification_guard

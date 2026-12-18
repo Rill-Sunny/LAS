@@ -4,7 +4,10 @@ import com.limitactivitysystem.activity.mapper.ActivityMapper;
 import com.limitactivitysystem.activity.mapper.ActivitySessionMapper;
 import com.limitactivitysystem.activity.model.Activity;
 import com.limitactivitysystem.activity.model.ActivitySession;
+import com.limitactivitysystem.identity.model.AppUser;
 import com.limitactivitysystem.identity.mapper.AppUserMapper;
+import com.limitactivitysystem.observability.PaymentTiming;
+import com.limitactivitysystem.observability.PaymentTiming.Phase;
 import com.limitactivitysystem.qualification.service.QualificationGuardService;
 import com.limitactivitysystem.security.CurrentUserProvider;
 import com.limitactivitysystem.ticketorder.dto.TicketPaymentResponse;
@@ -20,7 +23,6 @@ import com.limitactivitysystem.whitelist.service.QualificationService;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
 import org.springframework.stereotype.Service;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -49,7 +51,6 @@ public class TicketPaymentTransactionService {
     private final QualificationGuardService qualificationGuards;
     private final OutboxEventWriter outbox;
 
-    @Autowired
     public TicketPaymentTransactionService(TicketOrderMapper orders, TicketOrderItemMapper items, CurrentUserProvider currentUser,
                                 AppUserMapper users, ActivityMapper activities, ActivitySessionMapper sessions,
                                 QualificationService qualification, DatabaseTimeMapper databaseTime,
@@ -60,43 +61,36 @@ public class TicketPaymentTransactionService {
         this.databaseTime = databaseTime; this.resources = resources; this.seats = seats;
         this.issuance = issuance;
         this.qualificationGuards = qualificationGuards;
-        this.outbox = outbox;
-    }
-
-    public TicketPaymentTransactionService(TicketOrderMapper orders, TicketOrderItemMapper items, CurrentUserProvider currentUser,
-                                AppUserMapper users, ActivityMapper activities, ActivitySessionMapper sessions,
-                                QualificationService qualification, DatabaseTimeMapper databaseTime,
-                                TicketPaymentResourceService resources, SeatAllocator seats, TicketIssuanceService issuance,
-                                QualificationGuardService qualificationGuards) {
-        this(orders, items, currentUser, users, activities, sessions, qualification, databaseTime,
-                resources, seats, issuance, qualificationGuards, null);
+        this.outbox = java.util.Objects.requireNonNull(outbox);
     }
 
     /** Conflict recovery runs only after this transaction proxy has finished rollback. */
     @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED)
     public TicketPaymentResponse pay(@NotNull @Positive Long orderId) {
+        PaymentTiming.transactionEntered();
         TicketOrder order = lockAndValidateOrder(orderId);
-        Long userId = validateCurrentUser(order);
+        AppUser user = validateCurrentUser(order);
+        Long userId = user.getId();
         if ("PAID".equals(order.getStatus())) { return issuance.response(order); }
         validatePendingOrder(order, databaseTime.currentTime());
-        Scope scope = validateCurrentQualification(order, userId);
+        Scope scope = PaymentTiming.measure(Phase.QUALIFICATION, () -> validateCurrentQualification(order, user));
         List<TicketOrderItem> savedItems = loadOrderItems(order);
         int quantity = totalQuantity(savedItems);
 
         // Waiting on eligibility/other locks may cross the order deadline or session start.
         validatePendingOrder(order, databaseTime.currentTime());
-        resources.occupyPurchaseQuota(userId, order.getSessionId(), quantity, scope.session().getMaxTicketsPerUser());
+        PaymentTiming.run(Phase.QUOTA, () -> resources.occupyPurchaseQuota(userId, order.getSessionId(),
+                quantity, scope.session().getMaxTicketsPerUser()));
         // The coordinator performs decreaseZoneStock -> allocateSeats exactly once, under the same Zone locks.
-        var allocated = seats.allocate(order.getSessionId(), savedItems);
+        var allocated = PaymentTiming.measure(Phase.ALLOCATION, () -> seats.allocateLocked(scope.session(), savedItems));
         if (allocated.size() != quantity) { throw new IllegalStateException("Allocated seat count does not match order quantity"); }
         LocalDateTime now = databaseTime.currentTime();
         validatePendingOrder(order, now);
         validateTradableScope(scope.activity(), scope.session(), now);
 
-        issuance.createTickets(order, savedItems, allocated);
-        qualificationGuards.advanceVersion(userId, scope.activity().getActivityId());
+        var issued = PaymentTiming.measure(Phase.ISSUANCE, () -> issuance.createTickets(order, savedItems, allocated));
         markOrderPaid(order, scope);
-        return issuance.response(orders.findById(orderId));
+        return issuance.response(order, issued);
     }
 
     private void markOrderPaid(TicketOrder order, Scope scope) {
@@ -107,15 +101,18 @@ public class TicketPaymentTransactionService {
             throw failure(ORDER_PAYMENT_CONFLICT, "Order could not transition to paid");
         }
         // CURRENT_TIMESTAMP is statement-start time. Reject a statement that waited across a deadline too.
-        LocalDateTime afterUpdate = databaseTime.currentTime();
-        validatePendingOrder(order, afterUpdate);
-        validateTradableScope(scope.activity(), scope.session(), afterUpdate);
-        if (outbox != null) {
-            outbox.append("PAYMENT_SUCCEEDED", order.getOrderId(), Map.of(
-                    "orderId", order.getOrderId(),
-                    "userId", order.getBuyerId(),
-                    "content", "订单 " + order.getOrderId() + " 支付成功"));
+        var receipt = orders.findPaidReceipt(order.getOrderId());
+        if (receipt == null || receipt.paidAt() == null || receipt.checkedAt() == null) {
+            throw new IllegalStateException("Paid order receipt is missing");
         }
+        validatePendingOrder(order, receipt.checkedAt());
+        validateTradableScope(scope.activity(), scope.session(), receipt.checkedAt());
+        order.setStatus("PAID");
+        order.setPaidAt(receipt.paidAt());
+        PaymentTiming.run(Phase.OUTBOX, () -> outbox.append("PAYMENT_SUCCEEDED", order.getOrderId(), Map.of(
+                "orderId", order.getOrderId(),
+                "userId", order.getBuyerId(),
+                "content", "订单 " + order.getOrderId() + " 支付成功")));
     }
 
     private TicketOrder lockAndValidateOrder(Long orderId) {
@@ -124,14 +121,14 @@ public class TicketPaymentTransactionService {
         return order;
     }
 
-    private Long validateCurrentUser(TicketOrder order) {
+    private AppUser validateCurrentUser(TicketOrder order) {
         Long userId = currentUser.getAuthenticatedUserId();
         if (!userId.equals(order.getBuyerId())) { throw failure(ORDER_ACCESS_DENIED, "Only the buyer can pay this order"); }
         var user = users.findByIdForShare(userId);
         if (user == null || !"ACTIVE".equals(user.getStatus())) {
             throw failure(USER_DISABLED, "Current account is not active");
         }
-        return userId;
+        return user;
     }
 
     private void validatePendingOrder(TicketOrder order, LocalDateTime now) {
@@ -140,26 +137,26 @@ public class TicketPaymentTransactionService {
             throw failure(ORDER_EXPIRED, "Order payment deadline has passed");
         }
         if (order.getCreatedAt() != null && now.isBefore(order.getCreatedAt())) {
+            PaymentTiming.invalidOrderTime();
             throw failure(ORDER_NOT_PENDING, "Order creation time is in the future");
         }
     }
 
-    private Scope validateCurrentQualification(TicketOrder order, Long userId) {
+    private Scope validateCurrentQualification(TicketOrder order, AppUser user) {
+        Long userId = user.getId();
         ActivitySession session = sessions.findById(order.getSessionId());
         if (session == null) { throw failure(SESSION_NOT_AVAILABLE, "Order session is unavailable"); }
-        Activity activity = activities.findById(session.getActivityId());
+        Activity activity = activities.findByIdForShare(session.getActivityId());
         if (activity == null) { throw failure(ACTIVITY_NOT_FOUND, "Order activity not found"); }
-        validateTradableScope(activity, session, databaseTime.currentTime());
-        activity = activities.findByIdForShare(activity.getActivityId());
         session = sessions.findByIdForShare(order.getSessionId());
-        if (activity == null || session == null || !activity.getActivityId().equals(session.getActivityId())) {
+        if (session == null || !activity.getActivityId().equals(session.getActivityId())) {
             throw failure(SESSION_NOT_AVAILABLE, "Order scope is unavailable");
         }
         validateTradableScope(activity, session, databaseTime.currentTime());
-        if (!userId.equals(qualification.checkAgain(activity.getActivityId(), session.getActivitySessionId()))) {
+        if (!userId.equals(qualification.checkLocked(user, activity, session))) {
             throw failure(ORDER_ACCESS_DENIED, "Qualification identity does not match the order buyer");
         }
-        qualificationGuards.lockActivities(userId, List.of(activity.getActivityId()));
+        qualificationGuards.lockAndAdvanceForPayment(userId, activity.getActivityId());
         return new Scope(activity, session);
     }
 

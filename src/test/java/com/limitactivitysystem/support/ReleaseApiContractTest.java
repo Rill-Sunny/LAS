@@ -99,6 +99,31 @@ class ReleaseApiContractTest {
                         content.putObject("application/json").set("schema", schema(com.limitactivitysystem.security.SecurityErrorResponse.class));
                         content.putObject("application/problem+json").set("schema", JSON.createObjectNode().put("type", "object").put("additionalProperties", true));
                     }
+                    if (Set.of("ActivityQueryController_getActivity", "SeatLayoutQueryController_get",
+                            "ProductController_byActivity", "ProductController_get", "ProductController_sku").contains(id)) {
+                        var busy = responses.putObject("503").put("description",
+                                "CACHE_BACKEND_BUSY 表示等待回源超时。商品可见性无法核实时返回 PRODUCT_VISIBILITY_UNAVAILABLE。");
+                        busy.putObject("headers").putObject("Retry-After").put("description", "回源繁忙时建议等待的秒数")
+                                .putObject("schema").put("type", "integer");
+                        busy.putObject("content").putObject("application/problem+json").putObject("schema").put("type", "object");
+                    }
+                    if (id.equals("TicketOrderController_pay")) {
+                        for (String code : List.of("429", "503")) {
+                            var response = responses.putObject(code).put("description", code.equals("429")
+                                    ? "RATE_LIMITED，超过账号频率。退避后检查原订单。"
+                                    : "CAPACITY_REJECTED 表示支付未启动。PAYMENT_CONCURRENCY_RETRY_EXHAUSTED 或未知错误请先查原单，按技术失败处理。");
+                            response.putObject("headers").putObject("Retry-After")
+                                    .put("description", "受控拒绝时建议等待的秒数")
+                                    .putObject("schema").put("type", "integer");
+                            var body = response.putObject("content").putObject("application/problem+json")
+                                    .putObject("schema").put("type", "object");
+                            body.putObject("properties").putObject("code").put("type", "string")
+                                    .put("example", code.equals("429") ? "RATE_LIMITED" : "CAPACITY_REJECTED");
+                        }
+                    }
+                    if (id.equals("ReservationController_create") || id.equals("ReservationController_cancel")) {
+                        responses.putObject("500").put("description", "RESERVATION_QUOTA_INCONSISTENT 等技术错误，核查原预约与场次名额");
+                    }
                     operations++;
                 }
             }

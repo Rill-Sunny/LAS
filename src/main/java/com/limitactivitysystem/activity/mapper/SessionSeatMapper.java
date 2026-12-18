@@ -71,6 +71,15 @@ public interface SessionSeatMapper {
     List<SessionSeat> findByZoneId(@Param("zoneId") Long zoneId);
 
     @Select("""
+            SELECT s.seat_id, s.zone_id, s.row_no, s.seat_no
+            FROM session_zone z JOIN session_seat s ON s.zone_id=z.zone_id
+            WHERE z.session_id=#{sessionId}
+            ORDER BY s.zone_id, s.row_no, s.seat_no, s.seat_id
+            """)
+    @ResultMap("sessionSeatResultMap")
+    List<SessionSeat> positionsBySession(@Param("sessionId") Long sessionId);
+
+    @Select("""
             SELECT seat_id, zone_id, row_no, seat_no, allocation_priority, allocation_status
             FROM session_seat
             WHERE seat_id = #{id}
@@ -87,12 +96,35 @@ public interface SessionSeatMapper {
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
     List<SessionSeat> findAvailableByZoneId(@Param("zoneId") Long zoneId);
 
+    /** Only page while holding this zone's write lock, before any seat is changed. */
+    @Select("""
+            SELECT seat_id, zone_id, row_no, seat_no, allocation_priority, allocation_status
+            FROM session_seat WHERE zone_id = #{zoneId} AND allocation_status = 'AVAILABLE'
+            ORDER BY allocation_priority, row_no, seat_no, seat_id
+            LIMIT #{limit} OFFSET #{offset}
+            """)
+    @ResultMap("sessionSeatResultMap")
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    @Transactional(propagation = Propagation.MANDATORY)
+    List<SessionSeat> findAvailablePage(@Param("zoneId") Long zoneId, @Param("offset") int offset,
+                                        @Param("limit") int limit);
+
     @Update("""
             UPDATE session_seat SET allocation_status = 'SOLD'
             WHERE seat_id = #{seatId} AND zone_id = #{zoneId} AND allocation_status = 'AVAILABLE'
             """)
     @Transactional(propagation = Propagation.MANDATORY)
     int occupySeat(@Param("seatId") Long seatId, @Param("zoneId") Long zoneId);
+
+    /** Caller has proved the interval has exactly the requested IDs within one locked zone. */
+    @Update("""
+            UPDATE session_seat FORCE INDEX (PRIMARY) SET allocation_status = 'SOLD'
+            WHERE seat_id BETWEEN #{first} AND #{last} AND zone_id = #{zoneId}
+              AND allocation_status = 'AVAILABLE'
+            ORDER BY seat_id ASC
+            """)
+    @Transactional(propagation = Propagation.MANDATORY)
+    int occupyRange(@Param("first") Long first, @Param("last") Long last, @Param("zoneId") Long zoneId);
 
     @Select("SELECT COUNT(*) FROM session_seat WHERE zone_id = #{zoneId}")
     long countByZoneId(@Param("zoneId") Long zoneId);

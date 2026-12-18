@@ -178,6 +178,37 @@ class ActivityPublicationConcurrencyMySqlIntegrationTest extends ActivityMySqlTe
         assertThat(activityMapper.findById(activity.getActivityId()).getStatus()).isEqualTo("PUBLISHED");
     }
 
+    @Test
+    void rollbackAndConcurrentPublicationLeaveExactlyOneFullQuotaPerFreeSession() throws Exception {
+        Activity activity = insertDraft(publisher, "FREE");
+        long first = insertSession(activity).getActivitySessionId();
+        long second = insertSession(activity).getActivitySessionId();
+        String sql = "SELECT COUNT(*) FROM free_session_quota WHERE session_id IN (?, ?)";
+        try {
+            assertThatThrownBy(() -> asPublisher(() -> lockObserver.failAfterNextStatusUpdate(() -> {
+                publishService.publishActivity(activity.getActivityId());
+                return null;
+            }))).hasRootCauseMessage("Test failure after publication status UPDATE");
+            assertThat(jdbc.queryForObject(sql, Integer.class, first, second)).isZero();
+            assertThat(activityMapper.findById(activity.getActivityId()).getStatus()).isEqualTo("DRAFT");
+
+            CyclicBarrier start = new CyclicBarrier(2);
+            Callable<Void> publish = () -> {
+                start.await(10, TimeUnit.SECONDS);
+                publishService.publishActivity(activity.getActivityId());
+                return null;
+            };
+            var a = submit(new RootLockProbe(true), publish);
+            var b = submit(new RootLockProbe(true), publish);
+            assertThat(java.util.Arrays.asList(a.get(15, TimeUnit.SECONDS).errorCode(),
+                    b.get(15, TimeUnit.SECONDS).errorCode()))
+                    .containsExactlyInAnyOrder(null, ActivityErrorCode.ACTIVITY_ALREADY_PUBLISHED);
+            assertThat(jdbc.queryForObject(sql + " AND capacity=10 AND remaining=10", Integer.class, first, second)).isEqualTo(2);
+        } finally {
+            jdbc.update("DELETE FROM free_session_quota WHERE session_id IN (?, ?)", first, second);
+        }
+    }
+
     private Future<Outcome> submit(RootLockProbe probe, Callable<?> operation) {
         return workers.submit(() -> asPublisher(() -> lockObserver.observe(probe, () -> {
             try {

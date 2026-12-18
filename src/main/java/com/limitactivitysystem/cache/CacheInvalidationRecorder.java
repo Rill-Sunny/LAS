@@ -24,6 +24,30 @@ public class CacheInvalidationRecorder {
 
     @Transactional(propagation = Propagation.MANDATORY)
     public void record(String cacheIdentity) {
+        events.publishEvent(new CacheInvalidationRecorded(persist(cacheIdentity)));
+    }
+
+    /** The existing retry scanner delivers these tasks without Redis I/O on the paging thread. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void recordDeferred(String cacheIdentity) {
+        persist(cacheIdentity);
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void recordLayouts(java.util.List<Long> sessions) {
+        var keys = sessions.stream().distinct().sorted().map(id -> "las:seat-layout:" + id).toList();
+        for (int start=0; start < keys.size(); start+=100) {
+            var batch = keys.subList(start, Math.min(start+100, keys.size()));
+            jdbc.update("INSERT INTO cache_generation(cache_identity,generation) VALUES "
+                    + String.join(",", java.util.Collections.nCopies(batch.size(), "(?,1)"))
+                    + " ON DUPLICATE KEY UPDATE generation=generation+1", batch.toArray());
+            jdbc.update("INSERT INTO cache_invalidation_task(cache_identity,generation) "
+                    + "SELECT cache_identity,generation FROM cache_generation WHERE cache_identity IN ("
+                    + String.join(",", java.util.Collections.nCopies(batch.size(), "?")) + ")", batch.toArray());
+        }
+    }
+
+    private long persist(String cacheIdentity) {
         jdbc.update("""
                 INSERT INTO cache_generation(cache_identity, generation) VALUES (?, 1)
                 ON DUPLICATE KEY UPDATE generation = generation + 1
@@ -44,7 +68,7 @@ public class CacheInvalidationRecorder {
         if (taskId == null) {
             throw new IllegalStateException("Cache invalidation task id was not generated");
         }
-        events.publishEvent(new CacheInvalidationRecorded(taskId.longValue()));
+        return taskId.longValue();
     }
 
     public long currentGeneration(String cacheIdentity) {

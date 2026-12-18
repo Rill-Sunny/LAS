@@ -222,7 +222,15 @@ class RabbitMqOutboxReliabilityMySqlIntegrationTest {
 
         jdbc.update("UPDATE outbox_event SET lease_until = DATE_SUB(CURRENT_TIMESTAMP(3), INTERVAL 1 SECOND) WHERE event_id = ?",
                 eventId);
+        assertThat(claims.renewForSend(firstClaim, 60)).isFalse();
+        assertThat(claims.markFailed(firstClaim, 8, 1, "late")).isFalse();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> claims.markSent(firstClaim))
+                .isInstanceOf(IllegalStateException.class);
         OutboxEvent reclaimed = claimOne();
+        assertThat(claims.renewForSend(firstClaim, 60)).isFalse();
+        assertThat(claims.markFailed(firstClaim, 8, 1, "late")).isFalse();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> claims.markSent(firstClaim))
+                .isInstanceOf(IllegalStateException.class);
         assertThat(reclaimed.getEventId()).isEqualTo(eventId);
         assertThat(reclaimed.getAttempts()).isEqualTo(2);
         assertThat(reclaimed.getLeaseToken()).isNotEqualTo(firstClaim.getLeaseToken());
@@ -440,6 +448,33 @@ class RabbitMqOutboxReliabilityMySqlIntegrationTest {
                 "notifications",jdbc.queryForList("SELECT notification_id,event_id,user_id FROM notification WHERE event_id=?",id)));
         var directory=java.nio.file.Files.createDirectories(java.nio.file.Path.of("target","day21","mq"));
         objectMapper.writerWithDefaultPrettyPrinter().writeValue(directory.resolve(label+".json").toFile(),records);
+    }
+
+    @Test
+    void twoWorkersReclaimExactlyOnceAndExhaustedLeaseIsTerminal() throws Exception {
+        String id = paymentEvent(900_000_103L, "reclaim " + UUID.randomUUID());
+        var old = claimOne();
+        String expire = "UPDATE outbox_event SET lease_until=NOW(3)-INTERVAL 1 SECOND WHERE event_id=?";
+        jdbc.update(expire, id);
+        var start = new java.util.concurrent.CyclicBarrier(2);
+        java.util.concurrent.Callable<List<OutboxEvent>> compete = () -> {
+            start.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return claims.claimBatch(1, OUTBOX_MAX_ATTEMPTS, 60);
+        };
+        try (var workers = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var left = workers.submit(compete);
+            var right = workers.submit(compete);
+            var won = new ArrayList<>(left.get(15, java.util.concurrent.TimeUnit.SECONDS));
+            won.addAll(right.get(15, java.util.concurrent.TimeUnit.SECONDS));
+            assertThat(won).hasSize(1);
+            assertThat(won.getFirst().getLeaseToken()).isNotEqualTo(old.getLeaseToken());
+        }
+        assertThat(claims.markFailed(old, OUTBOX_MAX_ATTEMPTS, 1, "late")).isFalse();
+        jdbc.update("UPDATE outbox_event SET attempts=? WHERE event_id=?", OUTBOX_MAX_ATTEMPTS, id);
+        jdbc.update(expire, id);
+        assertThat(claims.claimBatch(1, OUTBOX_MAX_ATTEMPTS, 60)).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT status FROM outbox_event WHERE event_id=?", String.class, id))
+                .isEqualTo("FAILED");
     }
 
     private String paymentEvent(long userId, String content) {

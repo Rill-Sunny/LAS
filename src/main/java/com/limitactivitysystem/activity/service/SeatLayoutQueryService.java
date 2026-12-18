@@ -37,8 +37,10 @@ public class SeatLayoutQueryService {
 
     private SeatLayoutResponse load(Long sessionId) {
         if (sessions.findById(sessionId) == null) return null;
+        var byZone = seats.positionsBySession(sessionId).stream()
+                .collect(java.util.stream.Collectors.groupingBy(com.limitactivitysystem.activity.model.SessionSeat::getZoneId));
         List<SeatLayoutResponse.ZoneLayout> layouts = zones.findBySessionId(sessionId).stream().map(zone -> {
-            List<SeatLayoutResponse.SeatPosition> positions = seats.findByZoneId(zone.getZoneId()).stream()
+            List<SeatLayoutResponse.SeatPosition> positions = byZone.getOrDefault(zone.getZoneId(), List.of()).stream()
                     .map(seat -> new SeatLayoutResponse.SeatPosition(seat.getSeatId(), seat.getRowNo(), seat.getSeatNo()))
                     .toList();
             return new SeatLayoutResponse.ZoneLayout(zone.getZoneId(), zone.getName(), zone.getZoneType(), positions);

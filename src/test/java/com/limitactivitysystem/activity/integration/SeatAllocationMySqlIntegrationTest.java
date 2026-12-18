@@ -96,6 +96,29 @@ class SeatAllocationMySqlIntegrationTest extends PaymentResourceTestSupport {
         assertResourcePhaseOnly(order, 4);
     }
 
+    @Test void singleTicketReadsOnlyOneOfThreeAvailableSeats() {
+        var order = newOrder(session, buyer);
+        automaticItem(order, firstZone, 1, false);
+        var probe = new Probe();
+        assertThat(run(order, probe)).hasSize(1);
+        assertThat(probe.availableCounts).containsExactly(1);
+        assertThat(probe.events).containsOnlyOnce("CLAIM:" + firstZone.getZoneId())
+                .doesNotContain("ZONE:" + firstZone.getZoneId(), "STOCK:" + firstZone.getZoneId());
+    }
+
+    @Test void earliestStartWinsEvenWhenItsNeighbourIsOnAnotherPage() {
+        for (int number = 4; number <= 20; number++) { insertSeat(firstZone, number); }
+        jdbc.update("UPDATE session_zone SET total_amount=20, remains_amount=20 WHERE zone_id=?", firstZone.getZoneId());
+        jdbc.update("UPDATE session_seat SET row_no=1, allocation_priority=CASE seat_no WHEN 1 THEN 1 WHEN 2 THEN 3 ELSE 2 END WHERE zone_id=?",
+                firstZone.getZoneId());
+        var order = newOrder(session, buyer);
+        automaticItem(order, firstZone, 2, true);
+        var probe = new Probe();
+        assertThat(run(order, probe)).extracting(SeatAllocator.Allocation::seatId)
+                .containsExactly(firstSeats.get(0).getSeatId(), firstSeats.get(1).getSeatId());
+        assertThat(probe.availableCounts).containsExactly(16, 4);
+    }
+
     @Test void automaticAllocationUsesPriorityForCandidatesButIdOrderForActualWrites() {
         var order = newOrder(session, buyer);
         automaticItem(order, firstZone, 2, false);
@@ -267,7 +290,7 @@ class SeatAllocationMySqlIntegrationTest extends PaymentResourceTestSupport {
 
     private SessionSeat insertSeat(SessionZone zone, int number) {
         var seat = new SessionSeat(); seat.setZoneId(zone.getZoneId()); seat.setRowNo(1); seat.setSeatNo(number);
-        seat.setAllocationPriority(4 - number);
+        seat.setAllocationPriority(Math.max(1, 4 - number));
         assertThat(seatMapper.insert(seat)).isEqualTo(1);
         return seat;
     }
@@ -329,6 +352,7 @@ class SeatAllocationMySqlIntegrationTest extends PaymentResourceTestSupport {
             if (id.equals(UserSessionPurchaseMapper.class.getName() + ".ensureExists")) { probe.events.add("QUOTA_INIT"); }
             if (id.equals(UserSessionPurchaseMapper.class.getName() + ".tryIncrease")) { probe.events.add("QUOTA_TAKE"); }
             if (id.equals(SessionZoneMapper.class.getName() + ".findByIdForUpdate")) { probe.events.add("ZONE:" + parameters.get("zoneId")); }
+            if (id.endsWith("SessionZoneMapper.decreaseStockForSession")) { probe.events.add("CLAIM:" + parameters.get("zoneId")); }
             if (id.equals(SessionZoneMapper.class.getName() + ".decreaseStock")) { probe.events.add("STOCK:" + parameters.get("zoneId")); }
             boolean occupy = id.equals(SessionSeatMapper.class.getName() + ".occupySeat");
             if (occupy) {
@@ -338,7 +362,8 @@ class SeatAllocationMySqlIntegrationTest extends PaymentResourceTestSupport {
             }
             Object result = invocation.proceed();
             if (occupy && Integer.valueOf(1).equals(result)) { probe.successfulSeatWrites.incrementAndGet(); }
-            if (id.equals(SessionSeatMapper.class.getName() + ".findAvailableByZoneId")) {
+            if (id.equals(SessionSeatMapper.class.getName() + ".findAvailableByZoneId")
+                    || id.equals(SessionSeatMapper.class.getName() + ".findAvailablePage")) {
                 probe.availableCounts.add(((List<?>) result).size());
                 if (probe.afterAvailable != null) { probe.afterAvailable.countDown(); await(probe.releaseAvailable); probe.afterAvailable = null; }
             }

@@ -2,6 +2,11 @@ import http from 'k6/http';
 import exec from 'k6/execution';
 import { Counter, Rate, Trend } from 'k6/metrics';
 import { bases, work } from '../config.js';
+import { outcome } from './outcome.js';
+const categories = {};
+for (const name of ['success','business','rateLimit','capacity','technical','unknown']) {
+  categories[name] = new Counter('responses_' + name);
+}
 export const technicalErrors = new Rate('technical_errors');
 export const businessChecks = new Rate('business_checks');
 const accepted = new Counter('accepted_responses');
@@ -18,12 +23,26 @@ export function spec(path, token, body, name, offset=0, method='POST') {
 }
 export function classify(response, expectedCodes=[], predicate=null) {
   let body={};try{body=response.json();}catch(_){}
-  const success=response.status>=200 && response.status<300;
-  const expected=response.status===409 && expectedCodes.includes(body.code);
-  const valid=(success || expected) && (!success || !predicate || predicate(body));
+  body = body || {};
+  const ok=response.status>=200 && response.status<300;
+  const kind=outcome(response.status,body.code,expectedCodes,ok && (!predicate || predicate(body)));
+  const success=kind==='success', expected=kind==='business';
+  const valid=success || expected;
   if(exec.scenario.name==='measured') {
     requests.add(1); latency.add(response.timings.duration);
-    technicalErrors.add(!success && !expected); businessChecks.add(valid);
+    categories[kind].add(1);
+    const uncertain=kind==='technical' && response.request.method==='POST';
+    if(uncertain) categories.unknown.add(1);
+    technicalErrors.add(kind==='technical'); businessChecks.add(valid);
+    // Only finite workloads have an attempt ledger. Never log tokens or bodies.
+    if (__ENV.SCENARIO !== 'S08') {
+      const path=response.request.url.replace(/^https?:\/\/[^/]+/,'');
+      console.log('ATTEMPT '+JSON.stringify({
+        index:exec.scenario.iterationInTest, path, status:response.status, kind, uncertain,
+        code:body.code || response.error_code || null, orderId:body.orderId || null,
+        ms:response.timings.duration
+      }));
+    }
     if(success){accepted.add(1);successfulLatency.add(response.timings.duration);}
     if(expected){refused.add(1,{code:body.code});}
   }

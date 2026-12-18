@@ -34,7 +34,8 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest(properties={JwtTestTokens.SECRET_PROPERTY,"spring.flyway.enabled=false"})
+@SpringBootTest(properties={JwtTestTokens.SECRET_PROPERTY,"spring.flyway.enabled=false",
+        "cache.product.cleanup.initial-delay-ms=3600000","cache.product.cleanup.page-size=2"})
 @AutoConfigureMockMvc
 @Import({CurrentSchemaTestConfiguration.class,IsolatedRabbitTestConfiguration.class,ObservationConfiguration.class})
 @DirtiesContext(classMode=DirtiesContext.ClassMode.AFTER_CLASS)
@@ -44,6 +45,7 @@ class CancellationMySqlIntegrationTest extends PaymentResourceTestSupport {
     static final Map<String,Object> AUDIT=new ConcurrentSkipListMap<>();
     @DynamicPropertySource static void properties(DynamicPropertyRegistry r){r.add("messaging.rabbit.name-prefix",()->PREFIX);}
     @Autowired CancellationMapper cancellations;
+    @Autowired com.limitactivitysystem.cache.ActivityProductCacheCleanup productCleanup;
     @MockitoSpyBean CancellationBatchService batches;
     @Autowired CancellationWorker worker;
     @MockitoSpyBean CancellationItemProcessor processor;
@@ -92,7 +94,7 @@ class CancellationMySqlIntegrationTest extends PaymentResourceTestSupport {
                     "refunds",jdbc.queryForList("SELECT * FROM ticket_refund_request")));
             assertThat(differences).as(info.getDisplayName()).isEmpty();
         } finally {
-            for(String table:List.of("cancellation_batch_item","cancellation_batch","cancellation_scope","cancellation_event",
+            for(String table:List.of("activity_product_cache_cleanup","cancellation_batch_item","cancellation_batch","cancellation_scope","cancellation_event",
                     "reschedule_refund_link","reschedule_refund_submission","reschedule_response","reschedule_affected_ticket","session_reschedule_event",
                     "ticket_refund_item","ticket_refund_request","gift_inventory_operation_item","gift_inventory_operation","free_reservation","free_session_quota",
                     "ticket_qualification_after_sale_task","product_after_sale_item","product_after_sale_request","product_order_item","product_order","user_product_purchase",
@@ -166,6 +168,54 @@ class CancellationMySqlIntegrationTest extends PaymentResourceTestSupport {
         assertThat(count("SELECT COUNT(*) FROM ticket_refund_request")).isEqualTo(3);
 
         assertThat(jdbc.queryForObject("SELECT SUM(refund_amount) FROM ticket_refund_item WHERE status='SUCCEEDED'",java.math.BigDecimal.class)).isEqualByComparingTo("370.35");
+    }
+    @Test void productCleanupCheckpointIsAtomicAndIdempotent() throws Exception {
+        long parent=activity.getActivityId();
+        for(int i=0;i<3;i++)productSku("PUBLIC",null,null);
+        var ids=jdbc.queryForList("SELECT product_id FROM product WHERE activity_id=? ORDER BY product_id",Long.class,parent);
+        String tasks="SELECT COUNT(*) FROM cache_invalidation_task WHERE cache_identity LIKE 'las:product:%'";
+        long before=count(tasks);
+        long event=cancel(true,parent,"page");
+        assertThat(cancel(true,parent,"page")).isEqualTo(event);
+        assertThat(count("SELECT COUNT(*) FROM activity_product_cache_cleanup")).isOne();
+        assertThat(count(tasks)).isEqualTo(before);
+        productCleanup.processPage();
+        assertThat(count(tasks)).isEqualTo(before+2);
+        assertThat(count("SELECT last_product_id FROM activity_product_cache_cleanup WHERE completed_at IS NULL"))
+                .isEqualTo(ids.get(1));
+        productCleanup.processPage();
+        productCleanup.processPage();
+        assertThat(count(tasks)).isEqualTo(before+3);
+        assertThat(count("SELECT last_product_id FROM activity_product_cache_cleanup WHERE completed_at IS NOT NULL"))
+                .isEqualTo(ids.getLast());
+        drain(event);
+    }
+    @Test void rollbackOfActivityCancellationLeavesNoCleanup() throws Exception {
+        var probe=new Probe("CancellationMapper.cancelSessions",true,false);
+        probe.fail=true;
+        observation.current.set(probe);
+        try{
+            postJson("/publisher/activities/"+activity.getActivityId()+"/cancel",publisher,
+                    Map.of("requestId","rollback-activity","reason","test")).andExpect(status().isServiceUnavailable());
+        }finally{observation.current.remove();}
+        assertThat(count("SELECT COUNT(*) FROM activity_product_cache_cleanup")).isZero();
+        assertThat(count("SELECT COUNT(*) FROM activity WHERE activity_id=? AND status='PUBLISHED'",activity.getActivityId())).isOne();
+    }
+    @Test void wholeActivityHidesCachedProductsBeforeCancellationWorkerRuns() throws Exception {
+        long sku=productSku("PUBLIC",null,null);
+        long id=jdbc.queryForObject("SELECT product_id FROM sku WHERE sku_id=?",Long.class,sku);
+        mvc.perform(get("/products/{id}",id)).andExpect(status().isOk());
+        mvc.perform(get("/products/{id}/skus/{sku}",id,sku)).andExpect(status().isOk());
+        long sessionEvent=cancelSession();
+        assertThat(count("SELECT COUNT(*) FROM activity_product_cache_cleanup")).isZero();
+        mvc.perform(get("/products/{id}",id)).andExpect(status().isOk());
+        drain(sessionEvent);
+        long event=cancel(true,activity.getActivityId(),"whole-catalog");
+        mvc.perform(get("/products/{id}",id)).andExpect(status().isNotFound());
+        mvc.perform(get("/products/{id}/skus/{sku}",id,sku)).andExpect(status().isNotFound());
+        mvc.perform(get("/activities/{id}/products",activity.getActivityId()))
+                .andExpect(status().isOk()).andExpect(content().json("[]"));
+        drain(event);
     }
     @Test void activityCancellationPreservesFinishedHistoryAndCoversRemainingSessions() throws Exception {
         long historical=newOrder(other,otherZone,0);pay(historical).andExpect(status().isOk());
@@ -275,18 +325,20 @@ class CancellationMySqlIntegrationTest extends PaymentResourceTestSupport {
         assertThat(jdbc.queryForObject("SELECT status FROM free_reservation WHERE reservation_id=?",String.class,reservation)).isEqualTo("CANCELLED");
         assertThat(count("SELECT COUNT(*) FROM ticket WHERE status='VALID'")).isEqualTo(3);
     }
-    @ParameterizedTest @ValueSource(booleans={true,false})
-    void cancellationAndPaymentSerializeAtActualDatabaseGate(boolean payFirst) throws Exception {
+    @ParameterizedTest @org.junit.jupiter.params.provider.CsvSource({"true,true","false,true","true,false","false,false"})
+    void cancellationAndPaymentSerializeAtActualDatabaseGate(boolean payFirst, boolean whole) throws Exception {
+        Callable<Long> cutoff=()->whole?cancel(true,activity.getActivityId(),"pay-race"):cancelSession();
         long pending=newOrder(session,zone,3);
         var holder=new Probe(payFirst?"ActivityMapper.findByIdForShare":"CancellationMapper.cancelSessions",false,true);
         var waiter=new Probe(payFirst?"ActivityMapper.findByIdForUpdate":"ActivityMapper.findByIdForShare",true,false);
-        var first=async(()->observed(holder,()->payFirst?pay(pending).andExpect(status().isOk()).andReturn().getResponse().getStatus():cancelSession()));
+        var first=async(()->observed(holder,()->payFirst?pay(pending).andExpect(status().isOk()).andReturn().getResponse().getStatus():cutoff.call()));
         await(holder.entered);
-        var second=async(()->observed(waiter,()->payFirst?cancelSession():pay(pending).andReturn().getResponse().getStatus()));
-        try{await(waiter.entered);save("payment-cutoff-"+payFirst,awaitDatabaseLockWait(waiter.connection,holder.connection,"activity"));}finally{holder.release.countDown();}
+        var second=async(()->observed(waiter,()->payFirst?cutoff.call():pay(pending).andReturn().getResponse().getStatus()));
+        try{await(waiter.entered);save("payment-cutoff-"+whole+"-"+payFirst,awaitDatabaseLockWait(waiter.connection,holder.connection,"activity"));}finally{holder.release.countDown();}
         long a=first.get(20,TimeUnit.SECONDS),b=second.get(20,TimeUnit.SECONDS);long event=payFirst?b:a;
         if(!payFirst)assertThat(b).isEqualTo(409);drain(event);
         assertThat(ticketMapper.findByOrderId(pending)).hasSize(payFirst?1:0);
+        assertThat(count("SELECT COUNT(*) FROM ticket_refund_request WHERE status='SUCCEEDED'")).isEqualTo(payFirst?4:3);
         assertThat(count("SELECT COUNT(*) FROM ticket WHERE status='VALID'")).isZero();
     }
     @ParameterizedTest @ValueSource(booleans={true,false})

@@ -2,6 +2,8 @@ package com.limitactivitysystem.ticketorder.controller;
 
 import com.limitactivitysystem.ticketorder.exception.TicketOrderException;
 import com.limitactivitysystem.ticketorder.exception.PaymentConcurrencyException;
+import com.limitactivitysystem.ticketorder.exception.PaymentAdmissionException;
+import org.springframework.http.ResponseEntity;
 import jakarta.validation.ConstraintViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -30,6 +32,13 @@ public class TicketOrderRequestExceptionHandler {
                 exception.getErrorCode().getHttpStatus(), exception.getMessage());
         problem.setProperty("code", exception.getErrorCode().name());
         return problem;
+    }
+
+    @ExceptionHandler(PaymentAdmissionException.class)
+    public ResponseEntity<ProblemDetail> admissionRejected(PaymentAdmissionException exception) {
+        var problem = ProblemDetail.forStatusAndDetail(exception.status(), exception.getMessage());
+        problem.setProperty("code", exception.code().name());
+        return ResponseEntity.status(exception.status()).header("Retry-After", "1").body(problem);
     }
 
     @ExceptionHandler(PaymentConcurrencyException.class)

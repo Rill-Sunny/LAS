@@ -40,7 +40,7 @@ class TicketOrderCancellationRequestContractTest {
 
     @BeforeEach void activeBuyer() {
         AppUser user = new AppUser(); user.setId(1L); user.setRole("USER");
-        given(users.findById(1L)).willReturn(user);
+        given(users.findForJwt(1L)).willReturn(user);
     }
 
     @Test void cancellationReturnsTheClosedStateAndReason() throws Exception {

@@ -118,8 +118,9 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
         assertThat(observation.completion.get()).isEqualTo(TransactionSynchronization.STATUS_COMMITTED);
         assertThat(observation.events.get(0)).endsWith("TicketOrderMapper.findByIdForUpdate");
         int firstQuota = firstEvent(observation, ".ensureExists");
+        assertThat(firstEvent(observation, ".lockAndAdvanceForPayment")).isBetween(1, firstQuota - 1);
         assertThat(firstEvent(observation, ".findByScopeForShare")).isBetween(1, firstQuota - 1);
-        assertThat(firstEvent(observation, ".decreaseStock")).isGreaterThan(firstQuota);
+        assertThat(firstEvent(observation, ".decreaseStockForSession")).isGreaterThan(firstQuota);
         assertThat(orders.findById(order.getOrderId()).getStatus()).isEqualTo("PAID");
         assertThat(purchases.findValidCount(actor.getId(), session.getActivitySessionId())).isEqualTo(2);
         assertThat(zoneMapper.findById(zone.getZoneId()).getRemainsAmount()).isEqualTo(8);
@@ -340,8 +341,107 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
         assertThat(snapshot()).isEqualTo(paidSnapshot);
     }
 
-    @ParameterizedTest @CsvSource({".ensureExists,true", ".ensureExists,false", ".tryIncrease,true", ".tryIncrease,false",
-            ".decreaseStock,true", ".decreaseStock,false", ".occupySeat,true", ".occupySeat,false",
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void batchMapsPersistedIdsSeatsItemsAndPricesOnPayAndReplay(boolean automatic) throws Exception {
+        var order = createThroughHttp(buyer, 3, automatic, false);
+        var observed = observation(order);
+        var first = payAs(buyer, order.getOrderId(), observed);
+        for (var suffix : List.of("TicketMapper.insertBatch", "TicketMapper.findByOrderId", "TicketOrderItemMapper.findByOrderId")) {
+            assertThat(observed.events.stream().filter(id -> id.endsWith(suffix))).hasSize(1);
+        }
+        assertThat(first.tickets()).hasSize(3);
+        for (var ticket : first.tickets()) {
+            assertThat(jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM ticket t JOIN ticket_order_item i ON i.order_item_id=t.order_item_id
+                    WHERE i.order_id=? AND t.ticket_id=? AND t.order_item_id=? AND t.seat_id=?
+                      AND (i.requested_seat_id IS NULL OR i.requested_seat_id=t.seat_id)
+                      AND t.paid_price=i.unit_price AND t.paid_price=? AND t.status='VALID'
+                    """, Integer.class, order.getOrderId(), ticket.ticketId(), ticket.orderItemId(),
+                    ticket.seatId(), ticket.paidPrice())).isOne();
+        }
+        var replay = observation(order);
+        assertThat(payAs(buyer, order.getOrderId(), replay)).isEqualTo(first);
+        assertThat(replay.events.stream().filter(id -> id.endsWith("TicketMapper.findByOrderId"))).hasSize(1);
+        assertThat(paymentEvents(order)).isOne();
+        PaymentInvariantAssertions.assertConsistent(jdbc);
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"BEFORE", "AFTER", "SHORT_COUNT", "WRONG_SEAT"})
+    void batchFailureRollsBackEveryResource(String point) throws Exception {
+        var order = createThroughHttp(buyer, 3, false, false);
+        var original = snapshot();
+        var observed = observation(order);
+        observed.batchFault = point;
+        if ("BEFORE".equals(point) || "AFTER".equals(point)) {
+            observed.failSuffix = "TicketMapper.insertBatch";
+            observed.failBefore = "BEFORE".equals(point);
+            assertThatThrownBy(() -> payAs(buyer, order.getOrderId(), observed))
+                    .hasRootCauseInstanceOf(InjectedPaymentFailure.class);
+        } else {
+            assertThatThrownBy(() -> payAs(buyer, order.getOrderId(), observed)).isInstanceOf(IllegalStateException.class);
+        }
+        assertThat(observed.completions).containsExactly(TransactionSynchronization.STATUS_ROLLED_BACK);
+        assertThat(snapshot()).isEqualTo(original);
+        assertThat(paymentEvents(order)).isZero();
+        PaymentInvariantAssertions.assertConsistent(jdbc);
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"RANGE_SHORT", "MISSING_RECEIPT", "VERSION_FAILED"})
+    void earlyVersionAndRangeWritesRollBackWithTheOrder(String failure) throws Exception {
+        var order = createThroughHttp(buyer, 3, false, false);
+        var original = snapshot();
+        var observed = observation(order);
+        observed.batchFault = failure;
+        if (failure.equals("RANGE_SHORT")) {
+            assertThatThrownBy(() -> payAs(buyer, order.getOrderId(), observed))
+                    .isInstanceOfSatisfying(TicketOrderException.class,
+                            error -> assertThat(error.getErrorCode().name()).isEqualTo("SEAT_NOT_AVAILABLE"));
+        } else {
+            assertThatThrownBy(() -> payAs(buyer, order.getOrderId(), observed))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        assertThat(observed.completions).containsExactly(TransactionSynchronization.STATUS_ROLLED_BACK);
+        assertThat(snapshot()).isEqualTo(original);
+        assertThat(paymentEvents(order)).isZero();
+        PaymentInvariantAssertions.assertConsistent(jdbc);
+    }
+
+    private int paymentEvents(TicketOrder order) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM outbox_event WHERE event_type='PAYMENT_SUCCEEDED' AND aggregate_id=?",
+                Integer.class, order.getOrderId());
+    }
+
+    @Test void losingTheAcknowledgementAfterCommitReplaysTheSameTicketsAndSingleEvent() throws Exception {
+        var order = createThroughHttp(buyer, 2, false, false);
+        var observed = observation(order);
+        observed.loseAcknowledgement = true;
+        assertThatThrownBy(() -> payAs(buyer, order.getOrderId(), observed)).isInstanceOf(InjectedPaymentFailure.class);
+        assertThat(observed.completions).containsExactly(TransactionSynchronization.STATUS_COMMITTED);
+        assertThat(paymentEvents(order)).isOne();
+        var committed = snapshot();
+        var replay = payAs(buyer, order.getOrderId(), observation(order));
+        assertThat(replay.tickets()).extracting(ticket -> ticket.ticketId())
+                .containsExactlyElementsOf(jdbc.queryForList("SELECT ticket_id FROM ticket ORDER BY ticket_id", Long.class));
+        assertThat(snapshot()).isEqualTo(committed);
+        assertThat(paymentEvents(order)).isOne();
+        PaymentInvariantAssertions.assertConsistent(jdbc);
+    }
+
+    @Test void zeroOutboxRowsAbortsPayment() throws Exception {
+        var order = createThroughHttp(buyer, 2, false, false);
+        var original = snapshot();
+        var observed = observation(order);
+        observed.zeroOutbox = true;
+        assertThatThrownBy(() -> payAs(buyer, order.getOrderId(), observed)).isInstanceOf(IllegalStateException.class);
+        assertThat(observed.completions).containsExactly(TransactionSynchronization.STATUS_ROLLED_BACK);
+        assertThat(snapshot()).isEqualTo(original);
+        assertThat(paymentEvents(order)).isZero();
+    }
+
+    @ParameterizedTest @CsvSource({"OutboxEventMapper.insert,true", "OutboxEventMapper.insert,false",
+            ".lockAndAdvanceForPayment,true", ".lockAndAdvanceForPayment,false",
+            ".ensureExists,true", ".ensureExists,false", ".tryIncrease,true", ".tryIncrease,false",
+            ".decreaseStockForSession,true", ".decreaseStockForSession,false", ".occupySeat,true", ".occupySeat,false",
             "TicketMapper.insert,true", "TicketMapper.insert,false", ".markPaidIfPayable,true", ".markPaidIfPayable,false"})
     void everyWriteStageRollsBackTheWholePaymentOnAnInjectedTechnicalFailure(String sqlSuffix, boolean before) throws Exception {
         var order = createThroughHttp(buyer, 2, false, false);
@@ -351,12 +451,13 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
                 .isInstanceOf(org.springframework.dao.DataAccessException.class).hasRootCauseInstanceOf(InjectedPaymentFailure.class);
         assertThat(snapshot()).isEqualTo(original);
         assertThat(observed.completions).containsExactly(TransactionSynchronization.STATUS_ROLLED_BACK);
+        assertThat(paymentEvents(order)).isZero();
         assertThat(observed.events).noneMatch(event -> event.endsWith(".closePendingForInsufficientInventory"));
     }
 
     @ParameterizedTest @CsvSource({
             "AFTER_QUOTA,.tryIncrease,1,false,10,0,0",
-            "AFTER_ZONE,.decreaseStock,1,false,8,0,0",
+            "AFTER_ZONE,.decreaseStockForSession,1,false,8,0,0",
             "AFTER_FIRST_SEAT,.occupySeat,1,false,8,1,0",
             "AFTER_ALL_SEATS,.occupySeat,2,false,8,2,0",
             "AFTER_FIRST_TICKET,TicketMapper.insert,1,false,8,2,1",
@@ -388,7 +489,7 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
     void technicalFailuresNeverBecomeOutOfStockClosures(String failureType) throws Exception {
         var order = createThroughHttp(buyer, 2, false, false);
         var original = snapshot(); var observed = observation(order);
-        observed.failSuffix = ".decreaseStock"; observed.technicalType = failureType;
+        observed.failSuffix = ".decreaseStockForSession"; observed.technicalType = failureType;
         Class<? extends Exception> expected = switch (failureType) {
             case "CONNECTION" -> DataAccessResourceFailureException.class;
             case "SQL" -> BadSqlGrammarException.class;
@@ -477,7 +578,7 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
         var first = a.get(10, TimeUnit.SECONDS); var second = b.get(10, TimeUnit.SECONDS);
         assertThat(first.status()).isEqualTo(200); assertThat(second.status()).isEqualTo(200);
         assertThat(second.body()).isEqualTo(first.body());
-        assertThat(bObservation.events).noneMatch(event -> event.endsWith(".tryIncrease") || event.endsWith(".decreaseStock") || event.endsWith("TicketMapper.insert"));
+        assertThat(bObservation.events).noneMatch(event -> event.endsWith(".tryIncrease") || event.endsWith(".decreaseStockForSession") || event.endsWith("TicketMapper.insert"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ticket", Long.class)).isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ticket WHERE status = 'VALID'", Long.class)).isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ticket_order WHERE status = 'PAID'", Long.class)).isEqualTo(1);
@@ -526,7 +627,7 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
         var barrier = new CyclicBarrier(2);
         var firstObservation = observation(first); var secondObservation = observation(second);
         firstObservation.barrier = barrier; secondObservation.barrier = barrier;
-        firstObservation.barrierSuffix = quota ? ".ensureExists" : "SessionZoneMapper.findByIdForUpdate";
+        firstObservation.barrierSuffix = quota ? ".lockAndAdvanceForPayment" : "SessionZoneMapper.decreaseStockForSession";
         secondObservation.barrierSuffix = firstObservation.barrierSuffix;
         var a = async(() -> httpPay(buyer, first, firstObservation));
         var b = async(() -> httpPay(secondBuyer, second, secondObservation));
@@ -601,7 +702,7 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
                 held.countDown(); await(release); return null;
             }));
             await(held);
-            observed.notifySuffix = stage.equals("ORDER") ? "TicketOrderMapper.findByIdForUpdate" : "SessionZoneMapper.findByIdForUpdate";
+            observed.notifySuffix = stage.equals("ORDER") ? "TicketOrderMapper.findByIdForUpdate" : "SessionZoneMapper.decreaseStockForSession";
             observed.notified = gate();
             var attempt = async(() -> httpPay(buyer, order, observed)); await(observed.notified);
             awaitDatabaseLockWait(observed.lastConnection, holderId.get(), stage.equals("ORDER") ? "ticket_order" : "session_zone");
@@ -807,7 +908,8 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
         return observed;
     }
     private List<List<Map<String, Object>>> snapshot() {
-        return List.of("ticket_order", "ticket_order_item", "user_session_purchase", "session_zone", "session_seat", "ticket")
+        return List.of("ticket_order", "ticket_order_item", "user_session_purchase", "session_zone", "session_seat", "ticket",
+                        "user_activity_qualification_guard")
                 .stream().map(table -> jdbc.queryForList("SELECT * FROM " + table + " ORDER BY 1")).toList();
     }
     private int firstEvent(Observation observation, String suffix) {
@@ -841,6 +943,8 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
         final List<Integer> completions = new CopyOnWriteArrayList<>();
         final Set<Object> transactions = ConcurrentHashMap.newKeySet();
         CountDownLatch beforeFirstSeat; CountDownLatch releaseFirstSeat;
+        String batchFault;
+        boolean loseAcknowledgement; boolean zeroOutbox;
         String failSuffix; boolean failBefore; String technicalType;
         int failOccurrence = 1; final AtomicInteger failureMatches = new AtomicInteger();
         FailureState beforeFailure;
@@ -861,7 +965,8 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
         @Override public Object intercept(Invocation invocation) throws Throwable {
             Observation observation = current.get();
             if (observation == null || !TransactionSynchronizationManager.isActualTransactionActive()) { return invocation.proceed(); }
-            String id = ((MappedStatement) invocation.getArgs()[0]).getId(); observation.events.add(id);
+            String id = ((MappedStatement) invocation.getArgs()[0]).getId();
+            observation.events.add(id);
             var connection = ((Executor) invocation.getTarget()).getTransaction().getConnection();
             assertThat(connection.getAutoCommit()).isFalse();
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
@@ -870,6 +975,9 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
             }
             if (observation.transactions.add(TransactionSynchronizationManager.getResource(jdbc.getDataSource()))) {
                 TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override public void afterCommit() {
+                        if (observation.loseAcknowledgement) { throw new InjectedPaymentFailure(); }
+                    }
                     @Override public void afterCompletion(int status) { observation.completion.set(status); observation.completions.add(status); }
                 });
             }
@@ -888,6 +996,7 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
             boolean failNow = observation.failSuffix != null && id.endsWith(observation.failSuffix)
                     && observation.failureMatches.incrementAndGet() == observation.failOccurrence;
             if (observation.failBefore && failNow) { fail(observation); }
+            if (observation.zeroOutbox && id.endsWith("OutboxEventMapper.insert")) { return 0; }
             boolean insertTicket = id.endsWith("TicketMapper.insert");
             int insertNumber = insertTicket ? observation.ticketInserts.incrementAndGet() : 0;
             if (insertNumber == 2 && observation.zeroSecondTicketInsert || observation.zeroPaidUpdate && id.endsWith(".markPaidIfPayable")) { return 0; }
@@ -895,7 +1004,18 @@ class TicketPaymentMySqlIntegrationTest extends PaymentResourceTestSupport {
             if (occupy && observation.beforeFirstSeat != null) {
                 observation.beforeFirstSeat.countDown(); await(observation.releaseFirstSeat); observation.beforeFirstSeat = null;
             }
+            if ("RANGE_SHORT".equals(observation.batchFault) && id.endsWith(".occupyRange")) {
+                jdbc.update("UPDATE session_seat SET allocation_status='SOLD' WHERE seat_id=?", observation.firstSeatId);
+            }
             Object result = invocation.proceed();
+            if ("VERSION_FAILED".equals(observation.batchFault) && id.endsWith(".lockAndAdvanceForPayment")) { return 0; }
+            if ("MISSING_RECEIPT".equals(observation.batchFault) && id.endsWith(".findPaidReceipt")) { return List.of(); }
+            if (id.endsWith("TicketMapper.insertBatch")) {
+                if ("SHORT_COUNT".equals(observation.batchFault)) { return 2; }
+                if ("WRONG_SEAT".equals(observation.batchFault)) {
+                    jdbc.update("UPDATE ticket SET seat_id=? ORDER BY ticket_id LIMIT 1", Long.MAX_VALUE);
+                }
+            }
             if (insertNumber == 2 && observation.corruptTickets) {
                 var ticket = (com.limitactivitysystem.ticketorder.model.Ticket) invocation.getArgs()[1];
                 jdbc.update("INSERT INTO ticket (order_item_id, seat_id, paid_price, status) VALUES (?, ?, ?, 'VALID')",

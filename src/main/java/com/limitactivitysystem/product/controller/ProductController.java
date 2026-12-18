@@ -12,7 +12,13 @@ public class ProductController {
     private final ProductQueryService queries;private final ProductQualificationService qualification;
     public ProductController(ProductQueryService queries,ProductQualificationService qualification){this.queries=queries;this.qualification=qualification;}
     @GetMapping("/products/{productId}") public ProductResponse get(@PathVariable("productId") @Positive Long productId){return queries.get(productId);}
-    @GetMapping("/activities/{activityId}/products") public List<ProductResponse> byActivity(@PathVariable("activityId") @Positive Long activityId){return queries.byActivity(activityId);}
+    @GetMapping("/activities/{activityId}/products")
+    public List<ProductResponse> byActivity(@PathVariable("activityId") @Positive Long activityId,
+            @RequestParam(name="afterId",required=false) @Positive Long after,
+            @RequestParam(name="limit",required=false) @Positive @jakarta.validation.constraints.Max(100) Integer limit) {
+        return after == null && limit == null ? queries.byActivity(activityId)
+                : queries.page(activityId, after == null ? 0 : after, limit == null ? 50 : limit);
+    }
     @GetMapping("/products/{productId}/skus/{skuId}")
     public Sku sku(@PathVariable("productId") @Positive Long productId,@PathVariable("skuId") @Positive Long skuId){return queries.sku(productId,skuId);}
     @GetMapping("/products/{productId}/qualification")

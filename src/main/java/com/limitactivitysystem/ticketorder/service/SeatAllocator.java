@@ -3,10 +3,13 @@ package com.limitactivitysystem.ticketorder.service;
 import com.limitactivitysystem.activity.mapper.ActivitySessionMapper;
 import com.limitactivitysystem.activity.mapper.SessionSeatMapper;
 import com.limitactivitysystem.activity.mapper.SessionZoneMapper;
+import com.limitactivitysystem.activity.model.ActivitySession;
 import com.limitactivitysystem.activity.model.SessionSeat;
+import com.limitactivitysystem.observability.PaymentTiming;
 import com.limitactivitysystem.ticketorder.exception.TicketOrderErrorCode;
 import com.limitactivitysystem.ticketorder.exception.TicketOrderException;
 import com.limitactivitysystem.ticketorder.model.TicketOrderItem;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.IllegalTransactionStateException;
 import org.springframework.transaction.annotation.Propagation;
@@ -33,6 +36,8 @@ public class SeatAllocator {
     private final TicketPaymentResourceService resources;
     private final SelectedSeatAllocator selected;
     private final AutoSeatAllocator automatic;
+    @Value("${ticket.payment.paged-seats:true}")
+    private boolean pagedSeats = true;
 
     public SeatAllocator(ActivitySessionMapper sessions, SessionZoneMapper zones, SessionSeatMapper seats,
                          TicketPaymentResourceService resources, SelectedSeatAllocator selected, AutoSeatAllocator automatic) {
@@ -47,6 +52,15 @@ public class SeatAllocator {
     /** Caller has already locked the order, checked eligibility and acquired purchase quota in this transaction. */
     @Transactional(propagation = Propagation.MANDATORY)
     public List<Allocation> allocate(Long sessionId, List<TicketOrderItem> items) {
+        return allocateInTransaction(sessionId, null, items);
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    List<Allocation> allocateLocked(ActivitySession session, List<TicketOrderItem> items) {
+        return allocateInTransaction(session.getActivitySessionId(), session, items);
+    }
+
+    private List<Allocation> allocateInTransaction(Long sessionId, ActivitySession locked, List<TicketOrderItem> items) {
         if (!Integer.valueOf(Connection.TRANSACTION_READ_COMMITTED)
                 .equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())) {
             throw new IllegalTransactionStateException("Seat allocation requires an explicit READ_COMMITTED transaction");
@@ -54,7 +68,7 @@ public class SeatAllocator {
         if (sessionId == null || sessionId <= 0 || items == null || items.isEmpty()) {
             throw failure(INVALID_ORDER_ITEM, "A session and persisted order items are required");
         }
-        var session = sessions.findById(sessionId);
+        var session = locked == null ? sessions.findById(sessionId) : locked;
         if (session == null) { throw failure(SESSION_NOT_FOUND, "Session not found"); }
         String mode = session.getSeatMode();
         if (!"SELECT_SEAT".equals(mode) && !"AUTO_ASSIGN".equals(mode)) {
@@ -83,22 +97,21 @@ public class SeatAllocator {
             catch (ArithmeticException overflow) { throw failure(INVALID_ORDER_ITEM, "Zone quantity is too large"); }
         }
 
-        // Lock every Zone before acquiring any Seat, including orders whose Seat IDs interleave across Zones.
-        for (Long zoneId : quantities.keySet()) {
-            var zone = zones.findByIdForUpdate(zoneId);
-            if (zone == null) { throw failure(ZONE_NOT_FOUND, "Paid zone not found"); }
-            if (!sessionId.equals(zone.getSessionId())) { throw failure(INVALID_ZONE_FOR_SESSION, "Zone belongs to another session"); }
-            if (!"PAID".equals(zone.getZoneType())) { throw failure(GIFT_ZONE_NOT_PURCHASABLE, "Gift zone cannot be purchased"); }
-        }
-        quantities.forEach(resources::decreaseStock);
+        acquireStock(sessionId, quantities);
 
         var used = new HashSet<Long>();
         Map<Long, List<SessionSeat>> available = new HashMap<>();
+        Map<Long, AutoSeatAllocator.Candidates> candidates = new HashMap<>();
         List<Allocation> allocations = new ArrayList<>();
         for (TicketOrderItem item : items.stream().sorted(Comparator.comparing(TicketOrderItem::getOrderItemId)).toList()) {
             List<SessionSeat> chosen;
             if (mode.equals("SELECT_SEAT")) {
                 chosen = List.of(selected.select(item, seats.findById(item.getRequestedSeatId())));
+            } else if (pagedSeats) {
+                var zone = candidates.computeIfAbsent(item.getZoneId(), id -> automatic.new Candidates(
+                        (offset, limit) -> seats.findAvailablePage(id, offset, limit),
+                        items.size() == 1 && item.getQuantity() == 1));
+                chosen = zone.select(item.getQuantity(), item.getAcceptNonAdjacent(), used);
             } else {
                 var current = available.computeIfAbsent(item.getZoneId(), seats::findAvailableByZoneId);
                 chosen = automatic.select(current.stream().filter(seat -> !used.contains(seat.getSeatId())).toList(),
@@ -110,6 +123,17 @@ public class SeatAllocator {
             }
         }
         allocations.sort(Comparator.comparing(Allocation::seatId));
+        // IDs are unique and sorted. Consecutive physical positions alone do not imply a dense ID range.
+        if (quantities.size() == 1 && allocations.size() >= 3) {
+            var first = allocations.getFirst();
+            long last = allocations.getLast().seatId();
+            if (last - first.seatId() == allocations.size() - 1L) {
+                if (seats.occupyRange(first.seatId(), last, first.zoneId()) != allocations.size()) {
+                    throw failure(SEAT_NOT_AVAILABLE, "Not all seats could be acquired");
+                }
+                return List.copyOf(allocations);
+            }
+        }
         for (Allocation allocation : allocations) {
             if (seats.occupySeat(allocation.seatId(), allocation.zoneId()) != 1) {
                 throw failure(SEAT_NOT_AVAILABLE, "Seat could not be acquired");
@@ -123,4 +147,27 @@ public class SeatAllocator {
     }
 
     public record Allocation(Long orderItemId, Long zoneId, Long seatId) { }
+
+    private void acquireStock(Long sessionId, Map<Long, Integer> quantities) {
+        if (quantities.size() == 1) {
+            var only = quantities.entrySet().iterator().next();
+            // A successful primary-key update validates the whole zone set and holds its X lock.
+            Boolean taken = PaymentTiming.lockZone(() -> {
+                int rows = zones.decreaseStockForSession(only.getKey(), sessionId, only.getValue());
+                if (rows == 0) return null;
+                if (rows != 1) throw new IllegalStateException("Unexpected zone count");
+                return Boolean.TRUE;
+            });
+            if (taken != null) return;
+            // Diagnose under lock. A refund may have restored stock since the miss at READ COMMITTED.
+        }
+        // Lock every Zone before acquiring any Seat, including orders whose Seat IDs interleave across Zones.
+        for (Long zoneId : quantities.keySet()) {
+            var zone = PaymentTiming.lockZone(() -> zones.findByIdForUpdate(zoneId));
+            if (zone == null) { throw failure(ZONE_NOT_FOUND, "Paid zone not found"); }
+            if (!sessionId.equals(zone.getSessionId())) { throw failure(INVALID_ZONE_FOR_SESSION, "Zone belongs to another session"); }
+            if (!"PAID".equals(zone.getZoneType())) { throw failure(GIFT_ZONE_NOT_PURCHASABLE, "Gift zone cannot be purchased"); }
+        }
+        quantities.forEach(resources::decreaseStock);
+    }
 }

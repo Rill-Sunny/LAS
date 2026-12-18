@@ -9,6 +9,9 @@ LABEL org.opencontainers.image.title="Limited Activities System" org.opencontain
 COPY --chown=10001:10001 target/limited-activities-system-1.0.0.jar /app/app.jar
 USER 10001:10001
 ENV SPRING_PROFILES_ACTIVE=docker
+# Small CPU quotas and bursts after startup: avoid competing with C2 compilation.
+# Override JDK_JAVA_OPTIONS (including an empty value) for sustained-load profiles.
+ENV JDK_JAVA_OPTIONS="-XX:TieredStopAtLevel=1"
 EXPOSE 8080 9091
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["java", "-Dloader.main=com.limitactivitysystem.deployment.ContainerEntrypoint", "-cp", "/app/app.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"]

@@ -41,7 +41,7 @@ class ReservationRequestContractTest {
     @BeforeEach void consumers() {
         for (long id = 1; id <= 2; id++) {
             var user = new AppUser(); user.setId(id); user.setRole(id == 1 ? "USER" : "PUBLISHER");
-            given(users.findById(id)).willReturn(user);
+            given(users.findForJwt(id)).willReturn(user);
         }
     }
 
@@ -96,7 +96,7 @@ class ReservationRequestContractTest {
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void anonymousAndDisabledAccountsCannotWrite(boolean disabled) throws Exception {
         var user = new AppUser(); user.setId(1L); user.setStatus("DISABLED");
-        given(users.findById(1L)).willReturn(user);
+        given(users.findForJwt(1L)).willReturn(user);
         for (String path : paths()) {
             var request = post(path);
             if (disabled) { request.header(HttpHeaders.AUTHORIZATION, bearer("USER")); }

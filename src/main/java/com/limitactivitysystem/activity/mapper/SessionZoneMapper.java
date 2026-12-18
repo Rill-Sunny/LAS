@@ -75,6 +75,15 @@ public interface SessionZoneMapper {
     @Transactional(propagation = Propagation.MANDATORY)
     int decreaseStock(@Param("zoneId") Long zoneId, @Param("quantity") Integer quantity);
 
+    @Update("""
+            UPDATE session_zone SET remains_amount = remains_amount - #{quantity}
+            WHERE zone_id = #{zoneId} AND session_id = #{sessionId} AND zone_type = 'PAID'
+              AND #{quantity} > 0 AND remains_amount >= #{quantity}
+            """)
+    @Transactional(propagation = Propagation.MANDATORY)
+    int decreaseStockForSession(@Param("zoneId") Long zoneId, @Param("sessionId") Long sessionId,
+                                @Param("quantity") Integer quantity);
+
     @Select("""
             SELECT zone_id, session_id, name, zone_type, price, total_amount, remains_amount
             FROM session_zone

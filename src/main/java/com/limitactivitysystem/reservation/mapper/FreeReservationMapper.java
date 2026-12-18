@@ -44,6 +44,18 @@ public interface FreeReservationMapper {
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
     FreeReservation findActive(@Param("userId") Long userId, @Param("sessionId") Long sessionId);
 
+    record CreationTime(LocalDateTime createdAt, LocalDateTime checkedAt) { }
+
+    @Select("""
+            SELECT created_at AS createdAt, CURRENT_TIMESTAMP(3) AS checkedAt
+            FROM free_reservation
+            WHERE reservation_id = #{reservationId} AND user_id = #{userId}
+              AND session_id = #{sessionId} AND status = 'ACTIVE'
+            """)
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    @Transactional(propagation = Propagation.MANDATORY)
+    CreationTime confirmCreation(FreeReservation reservation);
+
     @Insert("""
             INSERT INTO free_reservation(user_id, session_id)
             SELECT #{userId}, s.activity_session_id
