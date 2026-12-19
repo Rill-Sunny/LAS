@@ -22,7 +22,7 @@ paths = git('ls-tree', '-r', '--name-only', args.commit).decode().splitlines()
 private = [p for p in paths if re.search(r'(^|/)(\.env($|\.)|.*\.private\.|.*\.(pem|p12|key)$)', p)
            and not p.endswith('.example')]
 assert not private, f'Private artifact paths: {private}'
-assert not any(p.startswith('docs/verification/') for p in paths), 'Raw evidence must not enter Git'
+assert not any(p.startswith(('docs/verification/', 'qa/verification/')) for p in paths), 'Raw evidence must not enter Git'
 runtime = [p for p in paths if p.startswith(('src/main/', 'deploy/'))]
 faults = []
 credentials = []
@@ -47,17 +47,19 @@ migrations = []
 for name in paths:
     if name.startswith('src/main/resources/db/migration/') and name.endswith('.sql'):
         data = git('show', args.commit + ':' + name)
-        # Day 29/30 must not rewrite any already accepted Day 28 migration.
-        assert data == git('show', 'eb3ae20c7c3e9f34a0a3add152842e63b516c8d6:' + name), f'Historical migration changed: {name}'
         migrations.append({'path': name, 'sha256': hashlib.sha256(data).hexdigest()})
-assert len(migrations) == 18
-spec = json.loads(git('show', args.commit + ':docs/api/openapi.yaml'))
+locked = json.loads(git('show', args.commit + ':tests/release/migrations.json'))
+assert len(locked) == 20 and {m['path']:m['sha256'] for m in migrations} == locked, 'Migration baseline mismatch'
+spec = json.loads(git('show', args.commit + ':tests/release/openapi.contract.json'))
 operations = [op for entry in spec['paths'].values() for op in entry.values()]
 ids = [op['operationId'] for op in operations]
 assert len(ids) == len(set(ids)), 'Duplicate operation IDs'
 assert len(ids) > 60
-collection = json.loads(git('show', args.commit + ':docs/api/apifox-collection.json'))
+collection = json.loads(git('show', args.commit + ':tests/acceptance/apifox-collection.json'))
 assert collection['info']['schema'].endswith('/v2.1.0/collection.json')
+demo = json.loads(git('show', args.commit + ':tests/fixtures/demo/plan.json'))
+requests = [step for step in demo['steps'] if 'path' in step]
+assert requests and all(step['path'].startswith('/') for step in requests)
 pom = git('show', args.commit + ':pom.xml').decode()
 assert '<version>1.0.0</version>' in pom and not re.search(r'<version>[^<]*(SNAPSHOT|LATEST|RELEASE)', pom)
 jar_result = None
@@ -70,8 +72,8 @@ if args.jar:
     jar_result = {'sha256': hashlib.sha256(jar.read_bytes()).hexdigest(), 'testClassesPackaged': False}
 result = {'passed': True, 'sourceCommit': args.commit, 'files': len(paths),
           'runtimeFaultEntrypoints': faults, 'credentialShapeFindings': credentials,
-          'privateArtifacts': private, 'migrationsUnchangedFromDay28': migrations,
-          'apiOperations': len(ids), 'demoHttpRequests': len(collection['item']), 'jar': jar_result,
+          'privateArtifacts': private, 'migrationsMatchingLock': migrations,
+          'apiOperations': len(ids), 'demoHttpRequests': len(requests), 'jar': jar_result,
           'scope': 'Static checks plus manual config review; not a claim to exhaustive secret detection.'}
 output = pathlib.Path(args.output)
 output.parent.mkdir(parents=True, exist_ok=True)

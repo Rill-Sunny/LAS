@@ -68,6 +68,14 @@ $before=Lab-Sql $lab "SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_row_loc
 $sourceFiles=@(Get-ChildItem (Join-Path $PSScriptRoot '.') -Recurse -File|ForEach-Object{@{path=$_.FullName.Substring($RepoRoot.Length+1);hash=(Get-FileHash $_.FullName).Hash}})
 Save-Lab (Join-Path $round 'workload-source.json') $sourceFiles
 $sampler=Start-Process (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile','-File',('"'+(Join-Path $PSScriptRoot 'collect.ps1')+'"'),'-RunDirectory',('"'+$RunDirectory+'"'),'-OutputDirectory',('"'+$round+'"')) -WindowStyle Hidden -PassThru
+function Save-CpuBudget([string]$side){
+    foreach($node in 'app-a','app-b'){
+        $stats=Lab-Compose $lab @('exec','-T',$node,'cat','/sys/fs/cgroup/cpu.stat')
+        $stats|Set-Content "$round/$node-$side.cpu"
+    }
+}
+$transactionRound=$Scenario -in 'S02','S03','S04','S05','S06'
+if($transactionRound){ Save-CpuBudget 'before' }
 $started=[DateTimeOffset]::UtcNow
 $args=@('run','--rm','--pull','never','--network',($lab.context.project+'_backend'),'-v',($RepoRoot+':/work:ro'),'-v',($round+':/results'),'-e','FIXTURE_FILE=/results/fixture.private.json','-e',"VUS=$Vus",'-e',"SCENARIO=$Scenario",'-e',('RUN_ID='+$label))
 if($Anonymous){$args+=@('-e','ANONYMOUS=1')}
@@ -78,6 +86,13 @@ try{
     $result=Invoke-Program docker $args -AllowFailure -OutputFile (Join-Path $round 'k6-output.log')
     $result.Error|Set-Content (Join-Path $round 'k6-error.log') -Encoding utf8
     $httpFinished=[DateTimeOffset]::UtcNow
+    if($transactionRound){
+        Save-CpuBudget 'after'
+        $since=$started.ToString('o')
+        $requests=(Lab-Compose $lab @('logs','--no-log-prefix','--no-color','--since',$since,'app-a','app-b')) -split '\r?\n'
+        $requests | Where-Object {$_ -match '"message":"Ticket payment request timing"|"message":"Product payment request timing"'} |
+            Set-Content "$round/request-timings.jsonl"
+    }
     if($Scenario -ne 'S08'){
         Get-Content -LiteralPath (Join-Path $round 'k6-error.log'),(Join-Path $round 'k6-output.log') |
             Where-Object { $_.StartsWith('ATTEMPT ') } | ForEach-Object { $_.Substring(8) } |

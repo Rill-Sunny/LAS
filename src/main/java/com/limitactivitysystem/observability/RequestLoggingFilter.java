@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 @Order(Ordered.HIGHEST_PRECEDENCE + 10)
 public class RequestLoggingFilter extends OncePerRequestFilter {
 
+    private static final java.util.regex.Pattern UNSAFE = java.util.regex.Pattern.compile("[\\p{Cntrl}\\s]");
     private static final Logger log = LoggerFactory.getLogger(RequestLoggingFilter.class);
 
     @Override
@@ -32,8 +33,9 @@ public class RequestLoggingFilter extends OncePerRequestFilter {
         boolean failed = false;
         MDC.put("requestId", requestId);
         response.setHeader("X-Request-ID", requestId);
-        if (request.getRequestURI().startsWith("/ticket-orders/") && request.getRequestURI().endsWith("/pay")) {
-            PaymentRequestTiming.start();
+        String path = request.getRequestURI();
+        if (path.endsWith("/pay") && (path.startsWith("/ticket-orders/") || path.startsWith("/product-orders/"))) {
+            PaymentRequestTiming.start(path.startsWith("/product-orders/"));
         }
         try {
             filterChain.doFilter(request, response);
@@ -63,6 +65,6 @@ public class RequestLoggingFilter extends OncePerRequestFilter {
 
     private static String safeLogValue(String value) {
         // Keep one request on one log line, including when a proxy supplies unusual URI characters.
-        return value.replaceAll("[\\p{Cntrl}\\s]", "_");
+        return UNSAFE.matcher(value).replaceAll("_");
     }
 }

@@ -468,8 +468,8 @@ class FreeReservationMySqlIntegrationTest extends PaymentResourceTestSupport {
         var second = otherSession.getActivitySessionId();
         Long third = jdbc.queryForObject("SELECT activity_session_id FROM activity_session WHERE activity_id=? AND activity_session_id NOT IN (?,?)",
                 Long.class, activity.getActivityId(), first, second);
-        var audit = java.nio.file.Files.readString(java.nio.file.Path.of("qa/tools/free-quota-audit.sql"));
-        var repair = java.nio.file.Files.readString(java.nio.file.Path.of("qa/tools/free-quota-backfill.sql"));
+        var audit = java.nio.file.Files.readString(java.nio.file.Path.of("tests/fixtures/quota/free-quota-audit.sql"));
+        var repair = java.nio.file.Files.readString(java.nio.file.Path.of("tests/fixtures/quota/free-quota-backfill.sql"));
         createHttp(buyer, first);
         createHttp(buyer, second);
         var cancelled = createHttp(buyer, third);

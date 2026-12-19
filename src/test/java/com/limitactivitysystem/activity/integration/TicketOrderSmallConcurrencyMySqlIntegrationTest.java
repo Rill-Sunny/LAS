@@ -53,6 +53,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class TicketOrderSmallConcurrencyMySqlIntegrationTest extends PaymentResourceTestSupport {
     @org.springframework.test.context.bean.override.mockito.MockitoBean
     private com.limitactivitysystem.cache.RedisRequestDeduplicator paymentDeduplicator;
+    // This test measures InnoDB contention below the instance/session gates, not admission throughput.
+    // Each acquire returns a closeable test lease. The HTTP load tests exercise both real gates.
+    @org.springframework.test.context.bean.override.mockito.MockitoBean(answers = org.mockito.Answers.RETURNS_MOCKS)
+    private com.limitactivitysystem.ticketorder.service.PaymentAdmission paymentAdmission;
+    @org.springframework.test.context.bean.override.mockito.MockitoBean
+    private com.limitactivitysystem.ticketorder.service.PaymentScopeGuard paymentScopeGuard;
     @LocalServerPort private int port;
     @Autowired private TicketOrderCloseService closing;
     private ActivitySession session;

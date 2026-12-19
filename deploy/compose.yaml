@@ -6,6 +6,8 @@ x-logging: &logging
 x-app-env: &app-env
   CACHE_ORIGIN_PERMITS: ${CACHE_ORIGIN_PERMITS:-6}
   CACHE_ORIGIN_WAIT_MS: ${CACHE_ORIGIN_WAIT_MS:-3000}
+  OUTBOX_ADMISSION_MAX_PENDING: ${OUTBOX_ADMISSION_MAX_PENDING:-5000}
+  OUTBOX_ADMISSION_MAX_AGE_SECONDS: ${OUTBOX_ADMISSION_MAX_AGE_SECONDS:-120}
   PAYMENT_PERMITS: ${PAYMENT_PERMITS:-4}
   PAYMENT_SESSION_RATE: ${PAYMENT_SESSION_RATE:-15}
   PAYMENT_SESSION_BURST: ${PAYMENT_SESSION_BURST:-100}
@@ -44,8 +46,8 @@ x-app: &app
   networks: [backend]
   depends_on:
     mysql: {condition: service_healthy}
-    redis: {condition: service_healthy}
-    rabbitmq: {condition: service_healthy}
+    redis: {condition: service_started}
+    rabbitmq: {condition: service_started}
     migrate: {condition: service_completed_successfully}
   healthcheck:
     # Use the pinned runtime's wget instead of launching a second JVM in the app CPU quota.

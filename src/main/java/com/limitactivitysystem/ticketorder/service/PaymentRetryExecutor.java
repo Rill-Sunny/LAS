@@ -45,7 +45,7 @@ public class PaymentRetryExecutor {
         boolean successful = false;
         try {
             admission.checkRate(userId);
-            var scope = scopeGuard.route(userId, orderId);
+            var scope = scopeGuard.route(userId, orderId, nanos -> admission.awaitSlot(started, nanos));
             while (true) {
                 try (var lease = admission.acquire(started, scope)) {
                     if (lease == null) {

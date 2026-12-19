@@ -63,7 +63,8 @@ public final class Day26EvidenceExtension implements AfterTestExecutionCallback 
         if (destination == null || destination.isBlank()) { throw new IllegalStateException("Day 26 evidence path missing"); }
         Path directory = Path.of(destination).toAbsolutePath().normalize();
         boolean allowed = List.of("day26", "day27", "day28", "day29", "day30").stream()
-                .anyMatch(day -> directory.startsWith(Path.of("docs/verification", day).toAbsolutePath().normalize()));
+                .anyMatch(day -> List.of("qa/verification", "docs/verification").stream()
+                        .anyMatch(root -> directory.startsWith(Path.of(root, day).toAbsolutePath().normalize())));
         if (!allowed) { throw new IllegalStateException("Evidence must remain in an owned Day 26-30 directory"); }
         Files.createDirectories(directory);
         String key = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")

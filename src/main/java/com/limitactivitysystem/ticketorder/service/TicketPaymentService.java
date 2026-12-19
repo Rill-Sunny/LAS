@@ -36,6 +36,7 @@ public class TicketPaymentService {
     /** Keep failure recording outside the failed payment transaction and any caller snapshot. */
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public TicketPaymentResponse pay(@NotNull @Positive Long orderId) {
+        PaymentRequestTiming.processing(orderId);
         long started = System.nanoTime();
         Long userId = null;
         TicketPaymentResponse result;

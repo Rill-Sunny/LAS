@@ -107,11 +107,18 @@ class ReleaseApiContractTest {
                                 .putObject("schema").put("type", "integer");
                         busy.putObject("content").putObject("application/problem+json").putObject("schema").put("type", "object");
                     }
+                    if (verb != RequestMethod.GET && verb != RequestMethod.HEAD && verb != RequestMethod.OPTIONS) {
+                        var unavailable = responses.putObject("503").put("description",
+                                "TRANSACTION_UNAVAILABLE，交易库不可写或实例正在退出。请先核实原请求。");
+                        unavailable.putObject("headers").putObject("Retry-After").putObject("schema").put("type", "integer");
+                        unavailable.putObject("content").putObject("application/problem+json").putObject("schema").put("type", "object")
+                                .putObject("properties").putObject("code").put("type", "string");
+                    }
                     if (id.equals("TicketOrderController_pay")) {
                         for (String code : List.of("429", "503")) {
                             var response = responses.putObject(code).put("description", code.equals("429")
                                     ? "RATE_LIMITED，超过账号频率。退避后检查原订单。"
-                                    : "CAPACITY_REJECTED 表示支付未启动。PAYMENT_CONCURRENCY_RETRY_EXHAUSTED 或未知错误请先查原单，按技术失败处理。");
+                                    : "TRANSACTION_UNAVAILABLE、MESSAGE_BACKLOG 或 CAPACITY_REJECTED 表示本次支付未启动。PAYMENT_CONCURRENCY_RETRY_EXHAUSTED 或未知错误请先查原单，按技术失败处理。");
                             response.putObject("headers").putObject("Retry-After")
                                     .put("description", "受控拒绝时建议等待的秒数")
                                     .putObject("schema").put("type", "integer");
@@ -131,13 +138,13 @@ class ReleaseApiContractTest {
         ObjectNode components = spec.putObject("components");
         components.set("schemas", schemas);
         components.putObject("securitySchemes").putObject("bearerAuth").put("type", "http").put("scheme", "bearer").put("bearerFormat", "JWT");
-        Path document = Path.of("docs/api/openapi.yaml");
+        Path document = Path.of("tests/release/openapi.contract.json");
         if (Boolean.getBoolean("release.api.export")) {
-            Files.createDirectories(document.getParent());
-            JSON.writerWithDefaultPrettyPrinter().writeValue(document.toFile(), spec);
+            Files.createDirectories(Path.of("target"));
+            JSON.writerWithDefaultPrettyPrinter().writeValue(Path.of("target/openapi.proposed.json").toFile(), spec);
         }
         assertThat(JSON.readTree(document.toFile()).equals(JSON.readTree(JSON.writeValueAsBytes(spec))))
-                .as("Regenerate with -Drelease.api.export=true after reviewing API changes").isTrue();
+                .as("Review target/openapi.proposed.json generated with -Drelease.api.export=true before accepting changes").isTrue();
         assertThat(operations).isGreaterThan(60);
         if (Boolean.getBoolean("release.classpath")) {
             Files.createDirectories(Path.of("target"));

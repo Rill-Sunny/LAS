@@ -162,7 +162,7 @@
     "tests": [
       {
         "class": "com.limitactivitysystem.activity.integration.ProductCatalogMySqlIntegrationTest",
-        "method": "at12RealCompetingSaleRollsBackEarlierSkuWithoutCorruptingTheLedger"
+        "method": "at12RealCompetingSaleSkipsAllDebitsWithoutCorruptingTheLedger"
       },
       {
         "class": "com.limitactivitysystem.activity.integration.ProductCatalogMySqlIntegrationTest",
@@ -170,7 +170,7 @@
       },
       {
         "class": "com.limitactivitysystem.activity.integration.ProductCatalogMySqlIntegrationTest",
-        "method": "p16_outOfStockAfterAnEarlierSkuUpdateRollsBackQuotaAndStockThenClosesTheWholeOrder"
+        "method": "p16_outOfStockRollsBackQuotaWithoutDebitsThenClosesTheWholeOrder"
       }
     ],
     "sql": "tests/sql/*.sql（messaging_reconciliation.sql 为诊断明细，其余正常结果必须为空）"

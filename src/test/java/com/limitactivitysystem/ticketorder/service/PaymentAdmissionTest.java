@@ -22,7 +22,7 @@ class PaymentAdmissionTest {
     private final PaymentAdmission gate = new PaymentAdmission(1, 0, 500, 2, registry);
     private final java.util.concurrent.Semaphore lane = new java.util.concurrent.Semaphore(1);
     private final PaymentScopeGuard guard = mock(PaymentScopeGuard.class);
-    @org.junit.jupiter.api.BeforeEach void prepareScope() { when(guard.route(anyLong(), anyLong())).thenReturn(lane); }
+    @org.junit.jupiter.api.BeforeEach void prepareScope() { when(guard.route(anyLong(), anyLong(), org.mockito.ArgumentMatchers.any())).thenReturn(lane); }
     private final PaymentRetryExecutor executor = new PaymentRetryExecutor(payment, backoff, telemetry, gate, guard);
 
     @Test void boundedEntryRejectsBeforeTransactionAndReturnsRetryAfter() {

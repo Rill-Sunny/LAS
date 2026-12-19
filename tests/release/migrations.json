@@ -1,0 +1,22 @@
+{
+  "src/main/resources/db/migration/V10__add_qualification_guard_and_order_version.sql": "fd54d4a4b4d3422b68906c39485ad3ee851526478925417f50569f370e114e67",
+  "src/main/resources/db/migration/V11__freeze_product_after_sales.sql": "849728434ccce763375f8f93415e44236457eef31e83547a600ad38cc002cd5e",
+  "src/main/resources/db/migration/V12__separate_after_sale_inspection_and_resalability.sql": "cd003cac06facf22f93fcb902443d277371c829224b9d3cb5ed6a32cd9847f7b",
+  "src/main/resources/db/migration/V13__create_cache_invalidation_tasks.sql": "b15e7469494426420f5a35166820679ee938e9da31c253066ae6226f6aafa4d3",
+  "src/main/resources/db/migration/V14__add_transactional_outbox_and_notification_processing.sql": "d28634313788910d1e842a35bb00fdb295ab27a4d7d32b995cce9a63f1f2ba67",
+  "src/main/resources/db/migration/V15__add_admin_role_for_outbox_replay.sql": "41632629df4330b9387c4fc3b78db884f0bc7ec71086e4e47c0197ba6acac83b",
+  "src/main/resources/db/migration/V16__add_ticket_qualification_after_sale_tasks.sql": "ff7ac2f984649181909dba9c125b5f18fc5cfff93e0b2fec9ba76273dc00c509",
+  "src/main/resources/db/migration/V17__add_session_reschedule_history.sql": "ad9aff04402f2af2c355b2f7f6b35e9184e7a97b353faf45f569d349eb55ac52",
+  "src/main/resources/db/migration/V18__add_cancellation_batches.sql": "b36c0842eb98a8616de7412cb331d7df3b5353b8ba508d38328ebe632f595562",
+  "src/main/resources/db/migration/V19__activity_product_cache_cleanup.sql": "b1776c36e5056056ccd6dbd2572f55dd9b0cf821d58a862d5800585862df2799",
+  "src/main/resources/db/migration/V1__create_schema.sql": "e984cbea4d9af24355633ff5eb7bbcb98819c7108cfaefb96a12f2b19f03db16",
+  "src/main/resources/db/migration/V20__order_available_seat_candidates.sql": "4005c84c54dd355ffc69aff393addf2882d0177ab78e7b09602e7192177eac37",
+  "src/main/resources/db/migration/V2__smokeTest_data.sql": "ea23eee07906760ce3766db07770bed5051784ed0b5df0218eff5347f5dfffa7",
+  "src/main/resources/db/migration/V3__create_whitelist_tables.sql": "8a33ec62f92040096b287064ad107c7c784840a139f8f7f54f1b5e670feb3076",
+  "src/main/resources/db/migration/V4__create_free_reservation_tables.sql": "a7841ba42493d012c8a3c23c703244ce5f4dcb6744c3fe5d7a7a45b85eb46cab",
+  "src/main/resources/db/migration/V5__create_ticket_refund_tables.sql": "035b5973664b483a73089dbc574e5b22d082b9d58ee771f604f199533f30adbc",
+  "src/main/resources/db/migration/V6__add_refund_processing_results.sql": "ea702bf1814e56da3a97ab882d4d2094dbea8aae7d37fd46fc8b475292af0e09",
+  "src/main/resources/db/migration/V7__add_gift_inventory_operations.sql": "87d04949bb54bdf9f1b8d0049ecd935003927175959ff44d0aac50aebdaf1455",
+  "src/main/resources/db/migration/V8__create_product_catalog.sql": "f4f62fec685bb4aa80857a2fbe8d1f31508f9a5d56dbb2eebb5018a9843c3dce",
+  "src/main/resources/db/migration/V9__create_product_orders.sql": "755790ae9d0dc41fda7c308ae198a0219f46161609681af51d8e332ddd33cc91"
+}

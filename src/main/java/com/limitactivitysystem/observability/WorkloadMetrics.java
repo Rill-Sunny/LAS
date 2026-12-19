@@ -21,20 +21,28 @@ import java.util.Map;
 public class WorkloadMetrics {
     private final JdbcTemplate jdbc;
     private final MeterRegistry meters;
+    @org.springframework.beans.factory.annotation.Value("${outbox.admission.max-pending:5000}")
+    private int maxPending = 5000;
+    @org.springframework.beans.factory.annotation.Value("${outbox.admission.max-age-seconds:120}")
+    private int maxAge = 120;
+    private volatile boolean growing;
+    private volatile boolean failed;
     private volatile Snapshot snapshot = new Snapshot(Double.NaN, Double.NaN, Map.of(), Map.of(), 0);
 
     public WorkloadMetrics(DataSource source, MeterRegistry meters) {
         jdbc = new JdbcTemplate(source); jdbc.setQueryTimeout(2); this.meters = meters;
-        Gauge.builder("outbox.pending", this, s -> s.snapshot.pending()).register(meters);
-        Gauge.builder("outbox.oldest.age", this, s -> s.oldestAge()).baseUnit("seconds").register(meters);
+        Gauge.builder("outbox.pending", this, s -> s.fresh() ? s.snapshot.pending() : Double.NaN).register(meters);
+        Gauge.builder("observability.workload.valid", this, s -> s.fresh() ? 1 : 0).register(meters);
+        Gauge.builder("outbox.admission.limited", this, s -> s.limitPublishing() ? 1 : 0).register(meters);
+        Gauge.builder("outbox.oldest.age", this, s -> s.fresh() ? s.oldestAge() : Double.NaN).baseUnit("seconds").register(meters);
         Gauge.builder("observability.workload.snapshot.age", this, s -> s.snapshot.sampledAt() == 0 ? Double.NaN
                 : Instant.now().getEpochSecond() - s.snapshot.sampledAt()).baseUnit("seconds").register(meters);
         for (String status : new String[]{"PENDING", "PROCESSING", "COMPLETED", "PARTIAL_FAILED"}) {
-            Gauge.builder("cancellation.batch", this, s -> s.snapshot.batches().getOrDefault(status, Double.NaN))
+            Gauge.builder("cancellation.batch", this, s -> s.fresh() ? s.snapshot.batches().getOrDefault(status, Double.NaN) : Double.NaN)
                     .tag("status", status).register(meters);
         }
         for (String status : new String[]{"PENDING", "PROCESSING", "RETRY_PENDING", "FAILED", "SUCCEEDED"}) {
-            Gauge.builder("cancellation.item", this, s -> s.snapshot.items().getOrDefault(status, Double.NaN))
+            Gauge.builder("cancellation.item", this, s -> s.fresh() ? s.snapshot.items().getOrDefault(status, Double.NaN) : Double.NaN)
                     .tag("status", status).register(meters);
         }
     }
@@ -48,12 +56,25 @@ public class WorkloadMetrics {
                     "PENDING", "PROCESSING", "COMPLETED", "PARTIAL_FAILED");
             var items = counts("SELECT status,COUNT(*) AS total FROM cancellation_batch_item GROUP BY status",
                     "PENDING", "PROCESSING", "RETRY_PENDING", "FAILED", "SUCCEEDED");
+            double next = ((Number) outbox.get("pending")).doubleValue();
+            growing = next > 0 && (Double.isNaN(snapshot.pending()) || next > snapshot.pending()
+                    || (next == snapshot.pending() && growing));
             snapshot = new Snapshot(((Number) outbox.get("pending")).doubleValue(),
                     Math.max(0, ((Number) outbox.get("age")).doubleValue()), batches, items, Instant.now().getEpochSecond());
+            failed = false;
         } catch (org.springframework.dao.DataAccessException unavailable) {
+            failed = true;
             meters.counter("observability.workload.refresh.failure").increment();
             // Keep the last sample and expose its age. Never report a false empty backlog on database failure.
         }
+    }
+
+    private boolean fresh() {
+        return !failed && Instant.now().getEpochSecond() - snapshot.sampledAt() <= 60;
+    }
+
+    public boolean limitPublishing() {
+        return snapshot.pending() >= maxPending || (growing && oldestAge() >= maxAge);
     }
 
     private double oldestAge() {

@@ -57,6 +57,21 @@ public class PaymentAdmission {
 
     long remaining(long start) { return budget - (System.nanoTime() - start); }
 
+    boolean awaitSlot(long start, long nanos) {
+        if (nanos <= 0 || nanos >= remaining(start) || !places.tryAcquire()) return false;
+        waiting.incrementAndGet();
+        try {
+            TimeUnit.NANOSECONDS.sleep(nanos);
+            return remaining(start) > 0;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            waiting.decrementAndGet();
+            places.release();
+        }
+    }
+
     Lease acquire(long start, Semaphore scope) {
         long begin = System.nanoTime();
         boolean entered = places.tryAcquire();

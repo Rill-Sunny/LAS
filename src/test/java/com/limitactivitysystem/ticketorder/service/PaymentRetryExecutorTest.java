@@ -34,7 +34,7 @@ class PaymentRetryExecutorTest {
 
     @Mock private PaymentScopeGuard guard;
     @BeforeEach void executor() {
-        given(guard.route(anyLong(), anyLong())).willReturn(new java.util.concurrent.Semaphore(1));
+        given(guard.route(anyLong(), anyLong(), org.mockito.ArgumentMatchers.any())).willReturn(new java.util.concurrent.Semaphore(1));
         retries = new PaymentRetryExecutor(payment, backoff, telemetry, new PaymentAdmission(4, 110, 8000, 100,
             new io.micrometer.core.instrument.simple.SimpleMeterRegistry()), guard); }
 

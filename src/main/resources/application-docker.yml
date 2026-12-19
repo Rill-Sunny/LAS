@@ -19,6 +19,12 @@ spring:
       maximum-pool-size: 10
       data-source-properties:
         useLocalSessionState: true
+        # Cache parsed SQL and column metadata per connection. No business rows are cached.
+        cachePrepStmts: true
+        prepStmtCacheSize: 128
+        prepStmtCacheSqlLimit: 2048
+        cacheResultSetMetadata: true
+        metadataCacheSize: 128
       minimum-idle: 2
       connection-timeout: 3000
       validation-timeout: 1000
@@ -45,7 +51,11 @@ management:
         enabled: true
       group:
         readiness:
-          include: readinessState,db,redis,rabbit
+          include: readinessState,transactionStore
+        cache:
+          include: redis
+        messaging:
+          include: rabbit
   tracing:
     enabled: ${TRACING_ENABLED:false}
     sampling:

@@ -1,4 +1,5 @@
-param([ValidateSet(27,28,29,30)][int]$Day,[string]$Image='las-backend:day26',[Parameter(Mandatory)][string]$SourceCommit)
+param([ValidateSet(27,28,29,30)][int]$Day,[string]$Image='las-backend:day26',[Parameter(Mandatory)][string]$SourceCommit,
+      [ValidateRange(1,254)][int]$LabSubnet)
 . (Join-Path $PSScriptRoot 'common.ps1')
 $runId=(Get-Date -Format 'yyyyMMdd-HHmmss')+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8)
 $evidence=Join-Path $RepoRoot "qa/verification/day$Day/$runId";[void][IO.Directory]::CreateDirectory($evidence)
@@ -14,6 +15,10 @@ $values.JWT_SECRET_BASE64=[Convert]::ToBase64String([Security.Cryptography.Rando
 foreach($name in $values.Keys){if($content -match "(?m)^$name="){$content=[regex]::Replace($content,"(?m)^$name=.*$",$name+'='+$values[$name])}else{$content+=[Environment]::NewLine+$name+'='+$values[$name]}}
 [IO.File]::WriteAllText($envFile,$content,[Text.UTF8Encoding]::new($false))
 Save-Lab (Join-Path $evidence 'context.json') @{project=$project;envFile=$envFile;day=$Day;sourceCommit=$SourceCommit;image=$Image;createdAt=[DateTimeOffset]::Now.ToString('o')}
+# Optional /24 for hosts whose default Docker pools are already allocated. Docker rejects overlaps.
+if($LabSubnet){
+    Save-Lab (Join-Path $evidence 'network.json') @{networks=@{backend=@{ipam=@{config=@(@{subnet="10.237.$LabSubnet.0/24"})}}}}
+}
 $lab=Open-Lab $evidence
 [void](Lab-Compose $lab @('config','--quiet'));[void](Lab-Compose $lab @('up','-d','--pull','never','--no-build'))
 Wait-Lab 'both applications ready' {try{(Invoke-RestMethod ($lab.appA+'/actuator/health')).status -eq 'UP' -and (Invoke-RestMethod ($lab.appB+'/actuator/health')).status -eq 'UP'}catch{$false}} 360

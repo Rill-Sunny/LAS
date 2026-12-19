@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongPredicate;
 
 import static com.limitactivitysystem.ticketorder.exception.PaymentAdmissionException.Code.*;
 
@@ -48,7 +49,16 @@ public class PaymentScopeGuard {
         this.burst = burst;
     }
 
-    Semaphore route(Long user, Long order) {
+    Semaphore route(Long user, Long order, LongPredicate awaitSlot) {
+        long started = System.nanoTime();
+        try {
+            return resolve(user, order, awaitSlot);
+        } finally {
+            com.limitactivitysystem.observability.PaymentRequestTiming.routed(System.nanoTime() - started);
+        }
+    }
+
+    private Semaphore resolve(Long user, Long order, LongPredicate awaitSlot) {
         try {
             Long count = redis.execute(COUNT, List.of(prefix + "las:payment:rate:" + user));
             if (count != null && count > userRate) throw new PaymentAdmissionException(RATE_LIMITED);
@@ -57,19 +67,43 @@ public class PaymentScopeGuard {
             meters.counter("las.payment.rate.fallback").increment();
         }
         Long session = orders.paymentScope(order, user);
-        return reserve(session == null ? 0L : session);
+        return reserve(session == null ? 0L : session, awaitSlot);
     }
 
-    private synchronized Semaphore reserve(long session) {
+    // Only the next caller may wait for a near-term slot. It owns neither a database
+    // connection nor a transaction permit. Never sleep while holding the lanes lock.
+    private Semaphore reserve(long session, LongPredicate awaitSlot) {
+        Lane lane;
+        long delay;
+        synchronized (this) {
+            lane = laneFor(session);
+            long now = System.nanoTime();
+            if (lane.pending) throw new PaymentAdmissionException(CAPACITY_REJECTED);
+            if (lane.allow(now)) return lane.slots;
+            delay = lane.budget.nextDelay(now);
+            if (delay > TimeUnit.MILLISECONDS.toNanos(125)) throw new PaymentAdmissionException(CAPACITY_REJECTED);
+            lane.pending = true;
+        }
+        try {
+            if (awaitSlot.test(delay)) {
+                synchronized (this) {
+                    if (lane.allow(System.nanoTime())) return lane.slots;
+                }
+            }
+            throw new PaymentAdmissionException(CAPACITY_REJECTED);
+        } finally {
+            synchronized (this) { lane.pending = false; }
+        }
+    }
+
+    private Lane laneFor(long session) {
         long now = System.nanoTime();
         if (lanes.size() >= 4096 && !lanes.containsKey(session)) {
-            lanes.values().removeIf(lane -> now - lane.last > TimeUnit.MINUTES.toNanos(1)
+            lanes.values().removeIf(lane -> !lane.pending && now - lane.last > TimeUnit.MINUTES.toNanos(1)
                     && lane.slots.availablePermits() == limit);
             if (lanes.size() >= 4096) throw new PaymentAdmissionException(CAPACITY_REJECTED);
         }
-        Lane lane = lanes.computeIfAbsent(session, ignored -> new Lane(now));
-        if (!lane.allow(now)) throw new PaymentAdmissionException(CAPACITY_REJECTED);
-        return lane.slots;
+        return lanes.computeIfAbsent(session, ignored -> new Lane(now));
     }
 
     // The long-term token budget alone allows a fresh full burst on top of a busy session.
@@ -85,8 +119,12 @@ public class PaymentScopeGuard {
             interval = TimeUnit.SECONDS.toNanos(burst) * 97 / (rate * 100L);
         }
 
+        long nextDelay(long now) {
+            return count < starts.length ? 0 : Math.max(0, interval - (now - starts[cursor]));
+        }
+
         boolean record(long now) {
-            if (count == starts.length && now - starts[cursor] < interval) return false;
+            if (nextDelay(now) > 0) return false;
             starts[cursor] = now;
             cursor = (cursor + 1) % starts.length;
             count = Math.min(count + 1, starts.length);
@@ -98,6 +136,7 @@ public class PaymentScopeGuard {
         private final Semaphore slots = new Semaphore(limit, true);
         private final SessionBudget budget;
         private long last;
+        private boolean pending;
         Lane(long now) {
             last = now;
             budget = new SessionBudget(burst, rate, now);
@@ -122,6 +161,12 @@ public class PaymentScopeGuard {
             this.tokens = burst;
             this.last = now;
             this.recent = new RollingWindow(burst, rate);
+        }
+
+        // Call immediately after allow(now) refreshed the token balance.
+        long nextDelay(long now) {
+            long refill = (long) Math.ceil((1 - tokens) * 1e9 / rate);
+            return Math.max(recent.nextDelay(now), refill);
         }
 
         boolean allow(long now) {

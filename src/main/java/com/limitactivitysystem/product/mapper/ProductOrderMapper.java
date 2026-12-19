@@ -12,6 +12,7 @@ import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import java.time.LocalDateTime;
 import java.util.List;
 
 @Mapper
@@ -208,6 +209,15 @@ public interface ProductOrderMapper {
               AND created_at <= CURRENT_TIMESTAMP(3) AND expires_at > CURRENT_TIMESTAMP(3)
             """)
     int markPaidIfPendingAndUnexpired(@Param("orderId") Long orderId);
+
+    record PaidReceipt(LocalDateTime paidAt, LocalDateTime checkedAt) {}
+
+    @Select("""
+            SELECT paid_at AS paidAt, CURRENT_TIMESTAMP(3) AS checkedAt
+              FROM product_order WHERE order_id=#{orderId} AND status='PAID'
+            """)
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    PaidReceipt paidReceipt(@Param("orderId") Long orderId);
 
     @Update("""
             UPDATE product_order

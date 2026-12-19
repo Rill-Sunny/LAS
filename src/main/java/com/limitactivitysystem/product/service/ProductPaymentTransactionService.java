@@ -121,9 +121,14 @@ public class ProductPaymentTransactionService {
             throw failure(PRODUCT_ORDER_NOT_PENDING, "Product order could not transition to paid");
         }
         // Reject and roll back if the PAID update itself crossed the database deadline.
-        checkDeadline(order);
-        ProductOrder paid = orders.findById(orderId);
-        return ProductOrderCreationService.response(paid, items);
+        var receipt = orders.paidReceipt(orderId);
+        if (receipt == null || receipt.paidAt() == null || receipt.checkedAt() == null) {
+            throw failure(PRODUCT_ORDER_NOT_PENDING, "Paid order receipt is unavailable");
+        }
+        checkDeadline(order, receipt.checkedAt());
+        order.setStatus("PAID");
+        order.setPaidAt(receipt.paidAt());
+        return ProductOrderCreationService.response(order, items);
     }
 
     private void acquireStock(Long orderId, SortedMap<Long, ProductOrderItem> bySku) {
@@ -234,7 +239,10 @@ public class ProductPaymentTransactionService {
     }
 
     private void checkDeadline(ProductOrder order) {
-        LocalDateTime now = databaseTime.currentTime();
+        checkDeadline(order, databaseTime.currentTime());
+    }
+
+    private void checkDeadline(ProductOrder order, LocalDateTime now) {
         if (order.getCreatedAt() == null || now.isBefore(order.getCreatedAt())) {
             throw failure(PRODUCT_ORDER_NOT_PENDING, "Product order creation time is invalid");
         }

@@ -23,3 +23,36 @@ groups:
         annotations:
           summary: 'RabbitMQ has dead-letter messages'
           description: 'Inspect consumer_failure and trace by event ID; fix cause before controlled replay.'
+      - alert: LasPaymentTechnicalErrors
+        expr: sum(increase(payment_failure_total{job="las-backend",reason="TECHNICAL_ERROR"}[2m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: 'Technical payment failure'
+          description: 'Inspect request ID and the original order before any retry. Clear after two minutes without new failures.'
+      - alert: LasPoolTimeout
+        expr: sum(increase(hikaricp_connections_timeout_total{job="las-backend"}[2m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: 'Connection acquisition timed out'
+          description: 'Check pool waiters and slow transactions. Reduce admission until two minutes without timeouts.'
+      - alert: LasScheduleLate
+        expr: max(max_over_time(business_schedule_lag_seconds_max{job="las-backend"}[1m])) > 1
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: 'Background job started over one second late'
+          description: 'Inspect lag by job and lane. Check CPU and broker confirms until the one-minute maximum falls.'
+      - alert: LasReconciliationFailed
+        expr: max(reconciliation_refund_differences{job="las-backend"}) > 0 or min(reconciliation_refund_last_success_seconds{job="las-backend"}) < time() - 90 or absent(reconciliation_refund_last_success_seconds{job="las-backend"})
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: 'Refund reconciliation failed or stopped'
+          description: 'Isolate suspect orders. Run full reconciliation and confirm a fresh successful probe with zero differences.'
+      - alert: LasWorkloadStale
+        expr: up{job="las-backend"} == 1 unless on(instance) (observability_workload_valid{job="las-backend"} == 1 and on(instance) observability_workload_snapshot_age_seconds{job="las-backend"} <= 60)
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: 'Workload snapshot stale on {{ $labels.instance }}'
+          description: 'Inspect refresh failures and DB reachability. Wait for a valid snapshot less than 60 seconds old.'

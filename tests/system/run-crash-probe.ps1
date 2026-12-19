@@ -4,7 +4,7 @@ param([Parameter(Mandatory)][string]$RunDirectory,[Parameter(Mandatory)][Validat
 $lab=Open-Lab $RunDirectory
 Assert-Lab ($lab.context.day -eq 28) 'Crash probe requires the owned Day 28 environment'
 $java='C:/Users/32170/.jdks/openjdk-23.0.1/bin'
-$classpath=[IO.File]::ReadAllText((Join-Path $RepoRoot 'qa/verification/day23/cached-test-classpath.txt'))
+$classpath=[IO.File]::ReadAllText((Join-Path $RepoRoot 'target/release-test-classpath.txt'))
 # Production classes and cached dependencies only. Test configuration must not enter the probe context.
 $classpath=(@($classpath.Split(';')|Where-Object{$_ -notmatch 'target[\\/]test-classes$'}) -join ';')
 $classes=Join-Path $OutputDirectory 'probe-classes';[void][IO.Directory]::CreateDirectory($classes)

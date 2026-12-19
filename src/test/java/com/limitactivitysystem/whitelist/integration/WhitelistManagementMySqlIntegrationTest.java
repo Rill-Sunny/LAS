@@ -430,6 +430,18 @@ class WhitelistManagementMySqlIntegrationTest {
 
     @TestConfiguration(proxyBeanMethods = false)
     static class DatabaseConfiguration {
+        // A temporary table belongs to one session. Scheduled jobs must never share this test connection
+        // or switch its auto-commit state underneath a foreground MyBatis transaction.
+        @Bean
+        static org.springframework.beans.factory.config.BeanFactoryPostProcessor singleSessionOnly() {
+            return factory -> {
+                String name = org.springframework.scheduling.config.TaskManagementConfigUtils.SCHEDULED_ANNOTATION_PROCESSOR_BEAN_NAME;
+                if (factory.containsBeanDefinition(name)) {
+                    ((org.springframework.beans.factory.support.BeanDefinitionRegistry) factory).removeBeanDefinition(name);
+                }
+            };
+        }
+
         @Bean
         SingleConnectionDataSource dataSource(DataSourceProperties properties) {
             return new SingleConnectionDataSource(properties.determineUrl(), properties.determineUsername(),

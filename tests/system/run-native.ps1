@@ -27,7 +27,7 @@ try{
     & (Join-Path $JavaHome 'bin/java.exe') -classpath $runtime Day26TestDatabase create *> (Join-Path $phase 'database-prepare.log')
     Assert-Lab ($LASTEXITCODE -eq 0) 'Owned test database setup failed'
     $before=SourceHashes;Save-Lab (Join-Path $phase 'source-before.json') $before
-    $arguments=@('-o','-B','clean','test','-Djunit.jupiter.extensions.autodetection.enabled=true',('-Dcache.redis.key-prefix=las:test:day28:'+$schema+':'))
+    $arguments=@('-o','-B','clean','test','-Drelease.classpath=true','-Djunit.jupiter.extensions.autodetection.enabled=true',('-Dcache.redis.key-prefix=las:test:day28:'+$schema+':'))
     if($Selection){$arguments+=('-Dtest='+$Selection)}
     $start=[DateTimeOffset]::Now;Write-Output "NATIVE_LOG=$phase/maven.log"
     & $MavenCommand @arguments *> (Join-Path $phase 'maven.log')

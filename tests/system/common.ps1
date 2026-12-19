@@ -20,6 +20,8 @@ function Open-Lab([string]$directory){
     Assert-Lab ($context.project -match '^lasday(27|28|29|30)-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}$') 'Only owned Day 27-30 projects are allowed'
     $settings=Read-DeploymentEnvironment $context.envFile
     $compose=(Get-ComposeArguments $context.project $context.envFile)+@('-f',(Join-Path $DeployRoot 'compose.acceptance.yaml'),'-f',(Join-Path $DeployRoot 'compose.day26-tests.yaml'),'-f',(Join-Path $DeployRoot 'compose.validation.yaml'),'--profile','core','--profile','observability')
+    $network=Join-Path $folder 'network.json'
+    if(Test-Path $network){$compose+=@('-f',$network)}
     @{directory=$folder;context=$context;settings=$settings;compose=$compose;appA=('http://127.0.0.1:'+$settings.APP_A_PORT);appB=('http://127.0.0.1:'+$settings.APP_B_PORT);prom=('http://127.0.0.1:'+$settings.PROMETHEUS_PORT);broker=('http://127.0.0.1:'+$settings.TEST_RABBIT_MANAGEMENT_PORT)}
 }
 function Lab-Sql($lab,[string]$sql,[switch]$Root){Invoke-DatabaseSql -Compose $lab.compose -Sql $sql -Root:$Root -Database $(if($Root){$lab.settings.MYSQL_DATABASE}else{$null})}
